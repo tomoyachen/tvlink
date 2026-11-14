@@ -231,6 +231,20 @@ class TvSession(
      * Blocking; call off the main thread. [restoreKeyboard] gives the TV its own keyboard back first,
      * which needs a working connection (on a dropped connection the TV restores it by itself).
      */
+    /** Puts the TV's keyboard back, asks adbd to reboot, then closes. */
+    fun reboot() {
+        runCatching { _remoteInput.value?.close(restoreKeyboard = true) }
+        _remoteInput.value = null
+        // adbd answers "reboot:" by restarting; the stream ends when the TV goes. Give it a few
+        // seconds, then close regardless (closing unblocks the read).
+        val request = thread(name = "tv-reboot", isDaemon = true) {
+            runCatching { dadb.open("reboot:").use { it.source.readUtf8() } }
+                .onFailure { Diag.i("TvSession", "reboot stream ended: $it") }
+        }
+        request.join(REBOOT_WAIT_MS)
+        close(restoreKeyboard = false)
+    }
+
     fun close(restoreKeyboard: Boolean = true) {
         if (!closed.compareAndSet(false, true)) return
         // Always stop the IME connector: left running it keeps opening adb connections to the TV,
@@ -336,5 +350,6 @@ class TvSession(
         const val REGULAR_FILE_0644 = 0x81A4 // S_IFREG | 0644
         const val INJECTOR_START_S = 30L
         const val HEARTBEAT_S = 15L
+        const val REBOOT_WAIT_MS = 5_000L
     }
 }

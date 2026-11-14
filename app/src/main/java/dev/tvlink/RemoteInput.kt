@@ -5,6 +5,8 @@ import dadb.AdbStream
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -33,6 +35,10 @@ class RemoteInput(
     val ready: StateFlow<Boolean> = _ready
 
     private val writer = Executors.newSingleThreadExecutor { Thread(it, "tv-ime-writer") }
+
+    /** Collects the answer to an "APPS" request (see [listApps]). */
+    @Volatile private var appsRequest: Pair<MutableList<TvApp>, CountDownLatch>? = null
+    @Volatile private var reportedHome: String? = null
     private val pendingText = AtomicReference<String?>(null)
     private val closed = AtomicBoolean(false)
     @Volatile private var stream: AdbStream? = null
@@ -101,6 +107,17 @@ class RemoteInput(
                         text = parts.getOrNull(3)?.let { decode(it) }.orEmpty(),
                     )
                     "BLUR" -> _field.value = null
+                    "APP" -> appsRequest?.first?.let { list ->
+                        val pkg = parts.getOrNull(1) ?: return@let
+                        list += TvApp(
+                            packageName = pkg,
+                            label = parts.getOrNull(4)?.let { decode(it) }?.takeIf { it.isNotBlank() } ?: pkg,
+                            system = parts.getOrNull(2) == "1",
+                            enabled = parts.getOrNull(3) != "0",
+                        )
+                    }
+                    "HOME" -> reportedHome = parts.getOrNull(1)
+                    "APPS_END" -> appsRequest?.second?.countDown()
                 }
             }
         } catch (e: Exception) {
@@ -119,6 +136,27 @@ class RemoteInput(
         writer.execute {
             val latest = pendingText.getAndSet(null) ?: return@execute
             send("SET " + Base64.encodeToString(latest.toByteArray(), Base64.NO_WRAP))
+        }
+    }
+
+    /**
+     * Installed apps with their real labels and the default launcher, as the TV's own package
+     * manager sees them (read by the TV-side IME); null if it is not connected.
+     */
+    fun listApps(timeoutMs: Long = 10_000): TvAppList? {
+        if (!_ready.value) return null
+        val list = Collections.synchronizedList(mutableListOf<TvApp>())
+        val done = CountDownLatch(1)
+        reportedHome = null
+        appsRequest = list to done
+        try {
+            writer.execute { send("APPS") }
+            if (!done.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) return null
+            return TvAppList(list.toList(), defaultHome = reportedHome, homeKnown = true)
+        } catch (e: Exception) {
+            return null
+        } finally {
+            appsRequest = null
         }
     }
 
@@ -160,7 +198,7 @@ class RemoteInput(
         const val PACKAGE = "dev.tvlink.ime"
         const val IME_ID = "dev.tvlink.ime/.RemoteInputService"
         /** Must match versionCode in ime/build.gradle.kts; a higher one makes TVLink update the TV. */
-        const val VERSION = 3
+        const val VERSION = 5
         private const val SOCKET = "tvlink_ime"
         private const val RETRY_MS = 1_000L
     }

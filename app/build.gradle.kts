@@ -17,8 +17,8 @@ android {
         applicationId = "dev.tvlink"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.4.6"
+        versionCode = 25
+        versionName = "0.5.0"
 
         // Diagnostic log + "导出诊断日志" are only in builds made with -Pdiagnostics=true.
         val diagnostics = project.findProperty("diagnostics") == "true"

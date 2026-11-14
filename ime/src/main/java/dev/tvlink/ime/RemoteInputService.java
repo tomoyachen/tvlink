@@ -2,6 +2,10 @@ package dev.tvlink.ime;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.ResolveInfo;
+import android.content.pm.PackageManager;
 import android.inputmethodservice.AbstractInputMethodService.AbstractInputMethodImpl;
 import android.inputmethodservice.InputMethodService;
 import android.net.LocalServerSocket;
@@ -25,6 +29,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
+import java.util.List;
 
 /**
  * "TVLink 远程输入": the TV's keyboard while the phone is connected. It has no keyboard of its own;
@@ -35,6 +40,7 @@ import java.nio.charset.Charset;
  *                 SET <b64>       replace the focused field's text
  *                 ENTER           the field's action (search / go / done) or Enter
  *                 BYE             switch back to the TV's own keyboard now
+ *                 APPS            list installed apps (see sendApps)
  *   TV -> phone:  FOCUS <inputType> <imeOptions> <b64 current text>
  *                 BLUR
  *
@@ -170,7 +176,60 @@ public final class RemoteInputService extends InputMethodService {
             enter();
         } else if ("BYE".equals(command)) {
             switchToPrevious();
+        } else if ("APPS".equals(command)) {
+            Thread lister = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    sendApps();
+                }
+            }, "tvlink-ime-apps");
+            lister.setDaemon(true);
+            lister.start();
         }
+    }
+
+    /**
+     * Lists installed apps with their real labels for the phone's app manager (adb alone cannot read
+     * labels on old Android). One line per app: APP <package> <system 0|1> <enabled 0|1> <b64 label>,
+     * then HOME <package> for the default launcher (if any), then APPS_END.
+     */
+    /** The launcher the Home key opens, or null if none is set as default (the system would ask). */
+    private static String defaultHome(PackageManager pm) {
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            ResolveInfo info = pm.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
+            if (info == null || info.activityInfo == null) return null;
+            String pkg = info.activityInfo.packageName;
+            return "android".equals(pkg) ? null : pkg; // "android" = the chooser, i.e. no default
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private void sendApps() {
+        PackageManager pm = getPackageManager();
+        int matchDisabled = 0x200; // GET_DISABLED_COMPONENTS / MATCH_DISABLED_COMPONENTS
+        List<ApplicationInfo> apps;
+        try {
+            apps = pm.getInstalledApplications(matchDisabled);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot list apps", e);
+            send("APPS_END");
+            return;
+        }
+        for (ApplicationInfo app : apps) {
+            boolean system = (app.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+            CharSequence label;
+            try {
+                label = app.loadLabel(pm);
+            } catch (RuntimeException e) {
+                label = app.packageName;
+            }
+            send("APP " + app.packageName + " " + (system ? 1 : 0) + " " + (app.enabled ? 1 : 0) + " " + b64(label));
+        }
+        String home = defaultHome(pm);
+        if (home != null) send("HOME " + home);
+        send("APPS_END");
     }
 
     private CharSequence currentText() {
