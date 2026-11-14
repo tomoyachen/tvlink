@@ -154,9 +154,15 @@ internal class AdbConnection internal constructor(
             closeable: Closeable?,
             onAwaitingApproval: () -> Unit,
         ): AdbConnection {
+            // TVLink patch: trace each step, so a stalled handshake shows where the device went quiet.
+            val start = System.nanoTime()
+            fun trace(step: String) = AdbTrace.log("handshake +${(System.nanoTime() - start) / 1_000_000}ms $step")
+
             adbWriter.writeConnect()
+            trace("> CNXN")
 
             var message = adbReader.readMessage()
+            trace("< ${commandName(message.command)}")
 
             if (message.command == Constants.CMD_AUTH) {
                 if (keyPair == null) throw AdbAuthException("Authentication required but no key pair was provided")
@@ -164,13 +170,17 @@ internal class AdbConnection internal constructor(
 
                 val signature = keyPair.signPayload(message)
                 adbWriter.writeAuth(Constants.AUTH_TYPE_SIGNATURE, signature)
+                trace("> AUTH signature")
 
                 message = adbReader.readMessage()
+                trace("< ${commandName(message.command)}")
                 if (message.command == Constants.CMD_AUTH) {
                     // TVLink patch: the key is not trusted yet; the device now asks its user to allow it.
                     onAwaitingApproval()
                     adbWriter.writeAuth(Constants.AUTH_TYPE_RSA_PUBLIC, keyPair.publicKeyBytes)
+                    trace("> AUTH public key (waiting for approval on the device)")
                     message = adbReader.readMessage()
+                    trace("< ${commandName(message.command)}")
                 }
             }
 
@@ -180,6 +190,7 @@ internal class AdbConnection internal constructor(
                 throw AdbConnectException("Connection failed: $message")
             }
 
+            trace("connected: ${String(message.payload).take(120)}")
             val connectionString = parseConnectionString(String(message.payload))
             val version = message.arg0
             val maxPayloadSize = message.arg1
@@ -188,6 +199,16 @@ internal class AdbConnection internal constructor(
         }
 
         // ie: "device::ro.product.name=sdk_gphone_x86;ro.product.model=Android SDK built for x86;ro.product.device=generic_x86;features=fixed_push_symlink_timestamp,apex,fixed_push_mkdir,stat_v2,abb_exec,cmd,abb,shell_v2"
+        private fun commandName(command: Int): String = when (command) {
+            Constants.CMD_CNXN -> "CNXN"
+            Constants.CMD_AUTH -> "AUTH"
+            Constants.CMD_OKAY -> "OKAY"
+            Constants.CMD_CLSE -> "CLSE"
+            Constants.CMD_WRTE -> "WRTE"
+            Constants.CMD_OPEN -> "OPEN"
+            else -> "0x%08x".format(command)
+        }
+
         private fun parseConnectionString(connectionString: String): ConnectionString {
             val keyValues = connectionString.substringAfter("device::")
                     .split(";")

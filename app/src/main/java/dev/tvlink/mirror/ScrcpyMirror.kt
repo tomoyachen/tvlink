@@ -1,6 +1,7 @@
 package dev.tvlink.mirror
 
-import android.util.Log
+import dev.tvlink.Diag
+
 import android.view.Surface
 import dadb.AdbStream
 import dev.tvlink.TvSession
@@ -56,7 +57,7 @@ class ScrcpyMirror(
                 run(surface)
             } catch (e: Exception) {
                 if (!stopped.get()) {
-                    Log.w(TAG, "mirroring failed", e)
+                    Diag.w(TAG, "mirroring failed", e)
                     listener.onFailed(explain(e))
                 }
             } finally {
@@ -158,7 +159,7 @@ class ScrcpyMirror(
         try {
             while (true) {
                 val line = stream.source.readUtf8Line() ?: break
-                Log.i(TAG, "server: $line")
+                Diag.i(TAG, "server: $line")
                 synchronized(serverLog) {
                     serverLog.addLast(line)
                     if (serverLog.size > 20) serverLog.removeFirst()
@@ -198,7 +199,7 @@ class ScrcpyMirror(
             try {
                 stream.sink.write(message).flush()
             } catch (e: Exception) {
-                Log.w(TAG, "control write failed", e)
+                Diag.w(TAG, "control write failed", e)
             }
         }
     }

@@ -1,7 +1,7 @@
 package dev.tvlink
 
-import android.util.Log
 import dadb.AdbStream
+import dadb.AdbStreamOpenException
 import dadb.Dadb
 import dadb.InstallResult
 import dadb.SyncResult
@@ -11,6 +11,7 @@ import okio.source
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -64,7 +65,7 @@ class TvSession(
             try {
                 startInjector(injectorDex)
             } catch (e: Exception) {
-                Log.w(TAG, "injector unavailable, staying on `input`", e)
+                Diag.w(TAG, "injector unavailable, staying on `input`", e)
                 _keyMode.value = KeyMode.Compat
             }
         }
@@ -74,7 +75,7 @@ class TvSession(
     private fun startInjector(dex: File) {
         push(dex, REMOTE_DEX)
 
-        val stream = dadb.open("shell:CLASSPATH=$REMOTE_DEX app_process / dev.tvlink.injector.Injector")
+        val stream = openWithoutTerminal("CLASSPATH=$REMOTE_DEX app_process / dev.tvlink.injector.Injector")
         val ready = AtomicBoolean(false)
         val settled = CountDownLatch(1)
         thread(name = "tv-injector-reader", isDaemon = true) {
@@ -84,18 +85,18 @@ class TvSession(
                     when {
                         line == "pong" -> lastPong = System.currentTimeMillis()
                         line == "READY" -> { ready.set(true); settled.countDown() }
-                        line.startsWith("FAIL") -> { Log.w(TAG, "injector: $line"); settled.countDown() }
-                        else -> Log.d(TAG, "injector: $line")
+                        line.startsWith("FAIL") -> { Diag.w(TAG, "injector: $line"); settled.countDown() }
+                        else -> Diag.d(TAG, "injector: $line")
                     }
                 }
             } catch (e: Exception) {
-                Log.d(TAG, "injector stream ended", e)
+                Diag.d(TAG, "injector stream ended", e)
             }
             settled.countDown()
             if (injector === stream) {
                 injector = null
                 _keyMode.value = KeyMode.Compat
-                if (!closed.get()) Log.w(TAG, "injector exited; using `input` from now on")
+                if (!closed.get()) Diag.w(TAG, "injector exited; using `input` from now on")
             }
         }
         if (!settled.await(INJECTOR_START_S, TimeUnit.SECONDS) || !ready.get()) {
@@ -163,6 +164,18 @@ class TvSession(
 
     fun exec(command: String): String = dadb.open("shell:$command").use { it.source.readUtf8() }
 
+    /**
+     * Runs [command] over adb's raw "exec:" service. Old adbd (e.g. Android 6) runs "shell:" commands
+     * on a terminal that echoes everything written to stdin back on stdout; "exec:" has no terminal.
+     * Falls back to "shell:" where adbd refuses "exec:" (before Android 5).
+     */
+    private fun openWithoutTerminal(command: String): AdbStream = try {
+        dadb.open("exec:$command")
+    } catch (e: AdbStreamOpenException) {
+        Diag.i(TAG, "exec: not supported, using shell:")
+        dadb.open("shell:$command")
+    }
+
     /** Opens a raw adb service stream, e.g. "shell:cmd" or "localabstract:name". */
     fun open(destination: String): AdbStream = dadb.open(destination)
 
@@ -172,20 +185,37 @@ class TvSession(
     }
 
     /** Blocking: installs and activates the TV-side IME. */
+    private val keyboardStarting = AtomicBoolean(false)
+
+    /**
+     * Blocking: installs and activates the TV-side IME. Only one setup runs at a time; extra calls
+     * (e.g. tapping "重试" repeatedly) are ignored rather than racing each other and leaving several
+     * IME connections behind.
+     */
     fun startRemoteInput(imeApk: File, rememberedPrevious: String?, onPrevious: (String) -> Unit) {
-        _keyboardError.value = null
-        _remoteInput.value?.let { old ->
-            _remoteInput.value = null
-            old.close()
+        if (!keyboardStarting.compareAndSet(false, true)) {
+            Diag.i(TAG, "keyboard setup already running")
+            return
         }
-        val input = RemoteInput(this, rememberedPrevious, onPrevious)
         try {
-            input.start(imeApk)
-        } catch (e: Exception) {
-            _keyboardError.value = e.message ?: e.javaClass.simpleName
-            throw e
+            _keyboardError.value = null
+            _remoteInput.value?.let { old ->
+                _remoteInput.value = null
+                // Not restoring the TV's own keyboard here: we switch straight back to ours, and
+                // every switch makes the TV rebind its IME.
+                old.close(restoreKeyboard = false)
+            }
+            val input = RemoteInput(this, rememberedPrevious, onPrevious)
+            try {
+                input.start(imeApk)
+            } catch (e: Exception) {
+                _keyboardError.value = e.message ?: e.javaClass.simpleName
+                throw e
+            }
+            if (closed.get()) input.close(restoreKeyboard = false) else _remoteInput.value = input
+        } finally {
+            keyboardStarting.set(false)
         }
-        if (closed.get()) input.close(restoreKeyboard = false) else _remoteInput.value = input
     }
 
     /**
@@ -204,12 +234,54 @@ class TvSession(
         runCatching { dadb.close() }
     }
 
+    /**
+     * Called when the app comes back to the foreground: the system may have frozen it long enough
+     * for the connection to die. Ping the TV and treat silence as a drop, so reconnecting starts
+     * now rather than at the next heartbeat.
+     */
+    fun checkAlive() {
+        if (closed.get()) return
+        thread(name = "tv-alive-check", isDaemon = true) {
+            val started = System.currentTimeMillis()
+            val alive = try {
+                ping(ALIVE_TIMEOUT_MS)
+            } catch (e: Exception) {
+                if (!closed.get()) Diag.w(TAG, "alive check error", e)
+                false
+            }
+            if (closed.get()) return@thread // a reconnect already replaced this session; its answer is moot
+            Diag.i(TAG, "alive check: ${if (alive) "ok" else "no answer"} after ${System.currentTimeMillis() - started}ms")
+            if (!alive) lost(LOST_MESSAGE)
+        }
+    }
+
+    /** True if the TV answers within [timeoutMs]. */
+    private fun ping(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        val stream = injector
+        if (stream != null) {
+            val sentAt = System.currentTimeMillis()
+            writer.submit { writeLine(stream, "p") }.get(timeoutMs, TimeUnit.MILLISECONDS)
+            while (System.currentTimeMillis() < deadline) {
+                if (lastPong >= sentAt) return true
+                Thread.sleep(50)
+            }
+            return false
+        }
+        // Compatibility mode (no injector): a shell round trip, bounded by the timeout.
+        val echo = FutureTask { exec("echo ok") }
+        thread(name = "tv-alive-echo", isDaemon = true) { echo.run() }
+        return echo.get(timeoutMs, TimeUnit.MILLISECONDS).contains("ok")
+    }
+
     private fun heartbeat() {
         if (closed.get()) return
         val stream = injector
         try {
             if (stream != null) {
-                if (System.currentTimeMillis() - lastPong > HEARTBEAT_S * 3 * 1000) {
+                val silentMs = System.currentTimeMillis() - lastPong
+                if (silentMs > HEARTBEAT_S * 3 * 1000) {
+                    Diag.w(TAG, "heartbeat: no pong for ${silentMs / 1000}s")
                     lost(LOST_MESSAGE)
                     return
                 }
@@ -219,6 +291,7 @@ class TvSession(
                 exec("echo")
             }
         } catch (e: Exception) {
+            Diag.w(TAG, "heartbeat failed", e)
             lost(LOST_MESSAGE)
         }
     }
@@ -229,7 +302,7 @@ class TvSession(
             try {
                 block()
             } catch (e: Exception) {
-                Log.w(TAG, "command failed", e)
+                Diag.w(TAG, "command failed", e)
                 lost(LOST_MESSAGE)
             }
         }
@@ -248,6 +321,7 @@ class TvSession(
     private companion object {
         const val TAG = "TvSession"
         const val LOST_MESSAGE = "连接已断开"
+        const val ALIVE_TIMEOUT_MS = 2_000L
         const val REMOTE_DEX = "/data/local/tmp/tvlink-injector.dex"
         const val REMOTE_APK = "/data/local/tmp/tvlink-install.apk"
         const val REGULAR_FILE_0644 = 0x81A4 // S_IFREG | 0644

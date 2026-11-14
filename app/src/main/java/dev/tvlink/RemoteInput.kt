@@ -1,7 +1,6 @@
 package dev.tvlink
 
 import android.util.Base64
-import android.util.Log
 import dadb.AdbStream
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,18 +45,25 @@ class RemoteInput(
      * TV takes focus, and may restart it later, so connecting is retried for the whole session.
      */
     fun start(imeApk: File) {
-        val installed = session.exec("dumpsys package $PACKAGE | grep versionCode").let {
-            Regex("versionCode=(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull()
-        }
+        // One shell round trip with native dumpsys only: `settings` and `ime` each boot a Java VM,
+        // which costs an old TV a second or two apiece on every reconnect.
+        val probe = session.exec("dumpsys package $PACKAGE | grep versionCode; dumpsys input_method | grep -e mCurMethodId -e mSelectedMethodId")
+        val installed = Regex("versionCode=(\\d+)").find(probe)?.groupValues?.get(1)?.toIntOrNull()
         if (installed == null || installed < VERSION) {
             session.install(imeApk) { _, _ -> }?.let { error("安装失败：$it") }
         }
-        val current = session.exec("settings get secure default_input_method").trim()
+        // Android < 10 prints mCurMethodId, newer versions mSelectedMethodId.
+        val current = Regex("(?:mCurMethodId|mSelectedMethodId)=(\\S+)").find(probe)?.groupValues?.get(1)?.takeIf { it != "null" }
+            ?: session.exec("settings get secure default_input_method").trim() // dumpsys format not recognized
         previousIme = if (current.isNotEmpty() && current != "null" && current != IME_ID) current else rememberedPrevious
         previousIme?.let(onPrevious)
-        val result = session.exec("ime enable $IME_ID; ime set $IME_ID")
-        if ("selected" !in result && "now enabled" !in result && "already" !in result) {
-            Log.w(TAG, "ime set: $result")
+        if (current == IME_ID) {
+            // Already the TV's keyboard. Selecting it again makes the TV rebind the IME, which on old
+            // TVs briefly leaves the new instance unable to listen (and the phone unable to connect).
+            Diag.i(TAG, "TVLink keyboard already active on the TV")
+        } else {
+            val result = session.exec("ime enable $IME_ID; ime set $IME_ID")
+            Diag.i(TAG, "switched TV keyboard from $current: ${result.trim().replace('\n', ' ')}")
         }
         thread(name = "tv-ime-connector", isDaemon = true) { connectLoop() }
     }
@@ -98,7 +104,7 @@ class RemoteInput(
                 }
             }
         } catch (e: Exception) {
-            Log.d(TAG, "ime stream ended", e)
+            Diag.d(TAG, "ime stream ended", e)
         }
         if (stream === s) {
             stream = null
@@ -125,7 +131,7 @@ class RemoteInput(
         try {
             s.sink.writeUtf8(line).writeUtf8("\n").flush()
         } catch (e: Exception) {
-            Log.w(TAG, "ime send failed", e)
+            Diag.w(TAG, "ime send failed", e)
         }
     }
 
@@ -154,7 +160,7 @@ class RemoteInput(
         const val PACKAGE = "dev.tvlink.ime"
         const val IME_ID = "dev.tvlink.ime/.RemoteInputService"
         /** Must match versionCode in ime/build.gradle.kts; a higher one makes TVLink update the TV. */
-        const val VERSION = 2
+        const val VERSION = 3
         private const val SOCKET = "tvlink_ime"
         private const val RETRY_MS = 1_000L
     }

@@ -95,7 +95,7 @@ fun DevicesScreen(state: LinkState, install: InstallState?) {
         }
     }
 
-    Scaffold(topBar = { TopAppBar(title = { Text("TVLink") }) }) { padding ->
+    Scaffold(topBar = { TopAppBar(title = { Text("TVLink") }, actions = { DiagnosticsMenu() }) }) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -201,7 +201,10 @@ private fun ConnectingCard(state: LinkState.Connecting) {
             CircularProgressIndicator(Modifier.size(28.dp))
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
-                Text("正在连接 ${state.device.title}", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    (if (state.reconnecting) "正在重连 " else "正在连接 ") + state.device.title,
+                    style = MaterialTheme.typography.titleSmall,
+                )
                 if (state.waitingForApproval) {
                     Text("请在电视弹窗中点「允许」", style = MaterialTheme.typography.bodySmall)
                 }

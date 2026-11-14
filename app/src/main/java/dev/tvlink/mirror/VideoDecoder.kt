@@ -1,9 +1,10 @@
 package dev.tvlink.mirror
 
+import dev.tvlink.Diag
+
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
-import android.util.Log
 import android.view.Surface
 import kotlin.concurrent.thread
 
@@ -38,7 +39,7 @@ class VideoDecoder(mime: String, width: Int, height: Int, surface: Surface) {
             if (index < 0) continue
             val buffer = codec.getInputBuffer(index) ?: return false
             if (size > buffer.capacity()) {
-                Log.w(TAG, "packet of $size bytes exceeds input buffer ${buffer.capacity()}, dropped")
+                Diag.w(TAG, "packet of $size bytes exceeds input buffer ${buffer.capacity()}, dropped")
                 codec.queueInputBuffer(index, 0, 0, ptsUs, 0)
                 return true
             }

@@ -3,6 +3,8 @@ package dev.tvlink.ui
 import android.view.KeyEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -55,7 +57,11 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.tvlink.InstallState
@@ -72,34 +78,75 @@ private val APK_TYPES = arrayOf("application/vnd.android.package-archive", "appl
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RemoteScreen(session: TvSession, install: InstallState?, onMirror: () -> Unit) {
+/**
+ * [reconnecting]: the connection dropped and is being restored automatically. The remote stays
+ * on screen, dimmed and ignoring taps, under a "正在重连…" bar, instead of flashing away.
+ */
+fun RemoteScreen(session: TvSession, install: InstallState?, onMirror: () -> Unit, reconnecting: Boolean = false) {
     val pickApk = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(TvLink::installFromUri)
     }
     val keyMode by session.keyMode.collectAsState()
+    // Most reconnects finish in well under a second; show nothing unless it takes longer, and then
+    // only in the title's second line (no extra bar, so the layout never moves) plus a soft fade.
+    var showReconnecting by remember { mutableStateOf(false) }
+    LaunchedEffect(reconnecting) {
+        if (reconnecting) {
+            delay(RECONNECT_INDICATOR_DELAY_MS)
+            showReconnecting = true
+        } else {
+            showReconnecting = false
+        }
+    }
+    val contentAlpha by animateFloatAsState(if (showReconnecting) 0.45f else 1f, tween(250), label = "reconnect")
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Column {
-                        Text(session.info.model, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            session.device.address + if (keyMode == KeyMode.Compat) " · 兼容模式" else "",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            session.info.model,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        if (showReconnecting) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp)
+                                Text(
+                                    "正在重连…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                )
+                            }
+                        } else {
+                            Text(
+                                // The dropped session's key mode is stale while reconnecting.
+                                session.device.address + if (keyMode == KeyMode.Compat && !reconnecting) " · 兼容模式" else "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 },
                 actions = {
-                    TextButton(onClick = onMirror) { Text("电视画面") }
-                    IconButton(onClick = { pickApk.launch(APK_TYPES) }) { Icon(Icons.Default.Add, contentDescription = "安装 APK") }
+                    TextButton(onClick = onMirror, enabled = !reconnecting) { Text("电视画面") }
+                    IconButton(onClick = { pickApk.launch(APK_TYPES) }, enabled = !reconnecting) {
+                        Icon(Icons.Default.Add, contentDescription = "安装 APK")
+                    }
                     IconButton(onClick = TvLink::disconnect) { Icon(Icons.Default.Close, contentDescription = "断开") }
+                    DiagnosticsMenu()
                 },
             )
         },
     ) { padding ->
         Column(
-            modifier = Modifier.fillMaxSize().padding(padding).imePadding().verticalScroll(rememberScrollState())
+            modifier = Modifier.fillMaxSize().padding(padding).imePadding()
+                .alpha(contentAlpha)
+                .then(if (reconnecting) BlockTouches else Modifier)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -126,7 +173,7 @@ fun RemoteScreen(session: TvSession, install: InstallState?, onMirror: () -> Uni
                 PillKey(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, "快进", hold = Hold.Repeat)
             }
 
-            KeyboardStatus(session)
+            if (!reconnecting) KeyboardStatus(session)
             Spacer(Modifier.height(8.dp))
         }
     }
@@ -155,6 +202,15 @@ private fun DPad() {
 private fun ArrowKey(code: Int, icon: ImageVector, description: String, modifier: Modifier) {
     KeyButton(code, Hold.Repeat, CircleShape, modifier.padding(6.dp).size(76.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
         Icon(icon, contentDescription = description, modifier = Modifier.size(40.dp))
+    }
+}
+
+private const val RECONNECT_INDICATOR_DELAY_MS = 600L
+
+/** Swallows every touch before the keys see it (while reconnecting there is nothing to send to). */
+private val BlockTouches = Modifier.pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
     }
 }
 

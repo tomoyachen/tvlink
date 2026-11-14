@@ -74,6 +74,7 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
     }
 
     override fun close() {
+        if (!closed) AdbTrace.log("close $host:$port")
         closed = true
         connection?.first?.close()
     }
@@ -99,9 +100,13 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
         val socketAddress = InetSocketAddress(host, port)
         val socket = Socket()
         socket.soTimeout = if (handshakeTimeout > 0) handshakeTimeout else socketTimeout
+        val start = System.nanoTime()
+        AdbTrace.log("tcp connect $host:$port (handshake timeout ${socket.soTimeout}ms)")
         try {
             socket.connect(socketAddress, connectTimeout)
+            AdbTrace.log("tcp connected in ${(System.nanoTime() - start) / 1_000_000}ms, local port ${socket.localPort}")
         } catch (e: IOException) {
+            AdbTrace.log("tcp connect failed after ${(System.nanoTime() - start) / 1_000_000}ms: $e")
             // A failed TCP connect (refused / unreachable / connect timeout) means nothing was
             // established. Surface it as a typed AdbException, not a raw java.net exception.
             throw AdbConnectException("Failed to connect to $host:$port", e)
@@ -109,9 +114,15 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
         if (keepAlive) {
             socket.keepAlive = true
         }
-        val adbConnection = AdbConnection.connect(socket, keyPair, writeTimeoutMillis) {
-            socket.soTimeout = socketTimeout // a person may take a while to tap "allow"
-            onAwaitingApproval()
+        val adbConnection = try {
+            AdbConnection.connect(socket, keyPair, writeTimeoutMillis) {
+                socket.soTimeout = socketTimeout // a person may take a while to tap "allow"
+                onAwaitingApproval()
+            }
+        } catch (e: Exception) {
+            AdbTrace.log("handshake failed after ${(System.nanoTime() - start) / 1_000_000}ms: $e")
+            runCatching { socket.close() }
+            throw e
         }
         socket.soTimeout = socketTimeout
         return adbConnection to socket

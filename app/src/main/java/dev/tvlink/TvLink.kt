@@ -2,7 +2,6 @@ package dev.tvlink
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
 import dadb.AdbAuthException
 import dadb.AdbKeyPair
 import dadb.Dadb
@@ -16,6 +15,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.net.ConnectException
@@ -25,10 +25,24 @@ import java.net.UnknownHostException
 
 sealed interface LinkState {
     data object Idle : LinkState
-    data class Connecting(val device: TvDevice, val waitingForApproval: Boolean = false) : LinkState
+    /**
+     * [reconnecting]: automatically restoring a connection that dropped; [previous] is that dropped
+     * session, so the remote can stay on screen (dimmed) instead of flashing to the device list.
+     */
+    data class Connecting(
+        val device: TvDevice,
+        val waitingForApproval: Boolean = false,
+        val reconnecting: Boolean = false,
+        val previous: TvSession? = null,
+    ) : LinkState
     data class Connected(val session: TvSession) : LinkState
-    /** [dropped]: an established connection was lost (vs. a connect attempt that failed). */
-    data class Failed(val device: TvDevice, val message: String, val dropped: Boolean = false) : LinkState
+    /** [dropped]: an established connection ([previous]) was lost, vs. a connect attempt that failed. */
+    data class Failed(
+        val device: TvDevice,
+        val message: String,
+        val dropped: Boolean = false,
+        val previous: TvSession? = null,
+    ) : LinkState
 }
 
 data class InstallState(
@@ -68,36 +82,76 @@ object TvLink {
         _devices.value = store.all()
         // RSA key generation takes a moment; do it before the first connect.
         scope.launch { keyPair() }
-    }
-
-    fun connect(device: TvDevice) {
-        session?.let { old -> scope.launch { old.close() } }
-        connectJob?.cancel()
-        _state.value = LinkState.Connecting(device)
-        connectJob = scope.launch {
-            var askedApproval = false
-            try {
-                val session = open(device) {
-                    // The TV is now showing its "allow USB debugging" dialog.
-                    askedApproval = true
-                    val now = _state.value
-                    if (now is LinkState.Connecting && now.device == device) _state.value = now.copy(waitingForApproval = true)
+        // Hold a foreground service for as long as a connection is live or being restored.
+        scope.launch {
+            _state.collect { s ->
+                when {
+                    s is LinkState.Connected -> ConnectionService.start(app, s.session.info.model)
+                    s is LinkState.Connecting && s.previous != null -> Unit
+                    s is LinkState.Failed && s.dropped -> Unit
+                    else -> ConnectionService.stop(app)
                 }
-                val saved = device.copy(name = session.info.model)
-                store.save(saved)
-                _devices.value = store.all()
-                _state.value = LinkState.Connected(session)
-                (_install.value)?.takeIf { it.phase == InstallState.Phase.WaitingForTv }?.let { installOn(session, it.apk) }
-                scope.launch { startRemoteInput(session) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _state.value = LinkState.Failed(device, describe(e, askedApproval))
             }
         }
     }
 
-    private fun open(device: TvDevice, onAwaitingApproval: () -> Unit): TvSession {
+    fun connect(device: TvDevice) {
+        resumeAfterIdle = null
+        connect(device, reconnecting = false, previous = null)
+    }
+
+    private fun connect(device: TvDevice, reconnecting: Boolean, previous: TvSession?) {
+        session?.let { old -> scope.launch { old.close() } }
+        connectJob?.cancel()
+        _state.value = LinkState.Connecting(device, reconnecting = reconnecting, previous = previous)
+        connectJob = scope.launch {
+            var askedApproval = false
+            val onAwaitingApproval = {
+                // The TV is now showing its "allow USB debugging" dialog.
+                askedApproval = true
+                val now = _state.value
+                if (now is LinkState.Connecting && now.device == device) _state.value = now.copy(waitingForApproval = true)
+            }
+            // Right after a drop, the first handshake to an old TV (Mi TV 4A) never gets an answer,
+            // while a second connection made right after it goes through at once. So reconnects use
+            // short handshakes and retry quickly instead of waiting out one long timeout.
+            val attempts = if (reconnecting) RECONNECT_ATTEMPTS else 1
+            val handshakeTimeout = if (reconnecting) RECONNECT_HANDSHAKE_MS else HANDSHAKE_MS
+            Diag.i(TAG, "${if (reconnecting) "reconnect" else "connect"} ${device.address}, up to $attempts attempt(s), handshake ${handshakeTimeout}ms")
+            var error: Exception? = null
+            for (attempt in 1..attempts) {
+                if (attempt > 1) delay(RECONNECT_BACKOFF_MS * (attempt - 1))
+                val started = System.currentTimeMillis()
+                try {
+                    val session = open(device, handshakeTimeout, onAwaitingApproval)
+                    Diag.i(TAG, "attempt $attempt connected in ${System.currentTimeMillis() - started}ms: ${session.info.model}, sdk ${session.info.sdk}")
+                    onConnected(session)
+                    return@launch
+                } catch (e: CancellationException) {
+                    Diag.i(TAG, "attempt $attempt cancelled")
+                    throw e
+                } catch (e: Exception) {
+                    Diag.w(TAG, "attempt $attempt failed after ${System.currentTimeMillis() - started}ms", e)
+                    error = e
+                    // Waiting on the person at the TV, or refused outright: retrying will not help.
+                    if (askedApproval || generateSequence<Throwable>(e) { it.cause }.any { it is AdbAuthException }) break
+                }
+            }
+            val message = describe(error!!, askedApproval)
+            Diag.w(TAG, "giving up on ${device.address}: $message")
+            _state.value = LinkState.Failed(device, message)
+        }
+    }
+
+    private fun onConnected(session: TvSession) {
+        store.save(session.device.copy(name = session.info.model))
+        _devices.value = store.all()
+        _state.value = LinkState.Connected(session)
+        (_install.value)?.takeIf { it.phase == InstallState.Phase.WaitingForTv }?.let { installOn(session, it.apk) }
+        scope.launch { startRemoteInput(session) }
+    }
+
+    private fun open(device: TvDevice, handshakeTimeout: Int, onAwaitingApproval: () -> Unit): TvSession {
         val dadb = Dadb.create(
             device.host, device.port, keyPair(),
             connectTimeout = 4_000,
@@ -105,7 +159,7 @@ object TvLink {
             socketTimeout = 120_000,
             keepAlive = true,
             // A trusted phone gets an answer within a second or two; silence means adbd is stuck.
-            handshakeTimeout = 15_000,
+            handshakeTimeout = handshakeTimeout,
             onAwaitingApproval = onAwaitingApproval,
         )
         try {
@@ -124,6 +178,12 @@ object TvLink {
     }
 
     fun disconnect() {
+        Diag.i(TAG, "disconnect by user")
+        resumeAfterIdle = null
+        disconnectNow()
+    }
+
+    private fun disconnectNow() {
         connectJob?.cancel()
         val old = session
         _state.value = LinkState.Idle
@@ -138,7 +198,7 @@ object TvLink {
                 prefs.edit().putString(key, previous).apply()
             }
         } catch (e: Exception) {
-            Log.w("TvLink", "remote input unavailable", e)
+            Diag.w("TvLink", "remote input unavailable", e)
         }
     }
 
@@ -149,6 +209,8 @@ object TvLink {
     }
 
     fun cancelConnect() {
+        Diag.i(TAG, "connect cancelled by user")
+        resumeAfterIdle = null
         connectJob?.cancel()
         _state.value = LinkState.Idle
     }
@@ -209,6 +271,10 @@ object TvLink {
     }
 
     @Volatile private var foreground = false
+    private var idleJob: Job? = null
+
+    /** TV to reconnect to when the app returns, after an idle disconnect in the background. */
+    @Volatile private var resumeAfterIdle: TvDevice? = null
 
     /**
      * A dropped connection (often the system freezing the app in the background) is reconnected
@@ -216,22 +282,47 @@ object TvLink {
      */
     private fun onLost(session: TvSession, reason: String) {
         if (this.session !== session) return
-        _state.value = LinkState.Failed(session.device, reason, dropped = true)
+        Diag.w(TAG, "connection to ${session.device.address} lost (${if (foreground) "foreground" else "background"})")
+        _state.value = LinkState.Failed(session.device, reason, dropped = true, previous = session)
         if (foreground) reconnectDropped()
     }
 
     fun onForeground() {
+        Diag.i(TAG, "app to foreground, state ${_state.value.javaClass.simpleName}")
         foreground = true
+        idleJob?.cancel()
+        resumeAfterIdle?.let { device ->
+            resumeAfterIdle = null
+            if (_state.value == LinkState.Idle) {
+                connect(device, reconnecting = true, previous = null)
+                return
+            }
+        }
+        // The system may have frozen the app in the background; find out now whether the
+        // connection survived instead of waiting for the next heartbeat.
+        session?.checkAlive()
         reconnectDropped()
     }
 
     fun onBackground() {
+        Diag.i(TAG, "app to background")
         foreground = false
+        // The foreground service keeps the connection alive in the background; don't hold it (and
+        // the TV's keyboard) forever. Disconnect cleanly after a while, and pick up again on return.
+        idleJob?.cancel()
+        idleJob = scope.launch {
+            delay(IDLE_DISCONNECT_MS)
+            val s = session ?: return@launch
+            if (foreground) return@launch
+            Diag.i(TAG, "idle in background for ${IDLE_DISCONNECT_MS / 60_000} min, disconnecting")
+            resumeAfterIdle = s.device
+            disconnectNow()
+        }
     }
 
     private fun reconnectDropped() {
         val failed = _state.value as? LinkState.Failed ?: return
-        if (failed.dropped) connect(failed.device)
+        if (failed.dropped) connect(failed.device, reconnecting = true, previous = failed.previous)
     }
 
     @Synchronized
@@ -271,6 +362,13 @@ object TvLink {
             else -> e.message ?: e.javaClass.simpleName
         }
     }
+
+    private const val TAG = "TvLink"
+    private const val HANDSHAKE_MS = 15_000
+    private const val IDLE_DISCONNECT_MS = 10 * 60_000L
+    private const val RECONNECT_HANDSHAKE_MS = 3_000
+    private const val RECONNECT_ATTEMPTS = 4
+    private const val RECONNECT_BACKOFF_MS = 500L
 
     const val REFUSED_MESSAGE = "电视待机、ADB 未开启，或 IP 已变更"
     const val OFFLINE_MESSAGE = "找不到电视：已关机、断网，或 IP 已变更"

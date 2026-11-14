@@ -2,6 +2,7 @@ package dev.tvlink.ime;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.inputmethodservice.AbstractInputMethodService.AbstractInputMethodImpl;
 import android.inputmethodservice.InputMethodService;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
@@ -9,6 +10,8 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.system.Os;
+import android.system.OsConstants;
 import android.text.InputType;
 import android.util.Base64;
 import android.util.Log;
@@ -42,6 +45,7 @@ public final class RemoteInputService extends InputMethodService {
     private static final String TAG = "TVLinkIme";
     private static final String SOCKET_NAME = "tvlink_ime";
     private static final long RESTORE_DELAY_MS = 15_000;
+    private static final long BIND_RETRY_MS = 500;
     private static final int UID_ROOT = 0;
     private static final int UID_SHELL = 2000;
     private static final Charset UTF8 = Charset.forName("UTF-8");
@@ -54,8 +58,16 @@ public final class RemoteInputService extends InputMethodService {
         }
     };
 
-    private LocalServerSocket server;
+    private volatile LocalServerSocket server;
+    private volatile LocalSocket client;
+    private volatile boolean destroyed;
     private volatile OutputStream out;
+    /**
+     * The token from the system's latest attachToken. On Android < 9 a service instance that the
+     * system unbinds and rebinds keeps its first token internally, so switching back to the TV's
+     * keyboard with that stale token is ignored ("Ignoring setInputMethod ... token").
+     */
+    private volatile IBinder latestToken;
     private EditorInfo editor;
     private SharedPreferences prefs;
 
@@ -77,12 +89,42 @@ public final class RemoteInputService extends InputMethodService {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         main.removeCallbacksAndMessages(null);
-        try {
-            if (server != null) server.close();
-        } catch (IOException ignored) {
+        // Release the socket name right away. On older Android, close() alone does not wake a thread
+        // blocked in accept(), so the name stays bound and the next instance gets "Address already in use".
+        LocalServerSocket s = server;
+        if (s != null) {
+            try {
+                Os.shutdown(s.getFileDescriptor(), OsConstants.SHUT_RDWR);
+            } catch (Exception ignored) {
+            }
+            try {
+                s.close();
+            } catch (IOException ignored) {
+            }
+        }
+        LocalSocket c = client;
+        if (c != null) {
+            try {
+                c.close();
+            } catch (IOException ignored) {
+            }
         }
         super.onDestroy();
+    }
+
+    @Override
+    public AbstractInputMethodImpl onCreateInputMethodInterface() {
+        return new TokenTrackingImpl();
+    }
+
+    private final class TokenTrackingImpl extends InputMethodImpl {
+        @Override
+        public void attachToken(IBinder token) {
+            latestToken = token;
+            super.attachToken(token);
+        }
     }
 
     // ---- focus tracking -------------------------------------------------------------------
@@ -166,7 +208,7 @@ public final class RemoteInputService extends InputMethodService {
     /** Gives the TV its own keyboard back: the one the phone reported, else the last one used. */
     private void switchToPrevious() {
         String previous = prefs.getString("previous", null);
-        IBinder token = getWindow().getWindow().getAttributes().token;
+        IBinder token = latestToken != null ? latestToken : getWindow().getWindow().getAttributes().token;
         InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         if (previous != null && !previous.isEmpty()) {
             try {
@@ -196,13 +238,28 @@ public final class RemoteInputService extends InputMethodService {
     // ---- socket ---------------------------------------------------------------------------
 
     private void acceptLoop() {
-        try {
-            server = new LocalServerSocket(SOCKET_NAME);
-        } catch (IOException e) {
-            Log.w(TAG, "cannot listen on " + SOCKET_NAME, e);
+        // The previous instance may still hold the name for a moment; keep trying until it is free.
+        boolean warned = false;
+        while (!destroyed) {
+            try {
+                server = new LocalServerSocket(SOCKET_NAME);
+                if (warned) Log.i(TAG, "listening on " + SOCKET_NAME + " after retrying");
+                break;
+            } catch (IOException e) {
+                if (!warned) Log.w(TAG, "cannot listen on " + SOCKET_NAME + " yet, retrying", e);
+                warned = true;
+                try {
+                    Thread.sleep(BIND_RETRY_MS);
+                } catch (InterruptedException ie) {
+                    return;
+                }
+            }
+        }
+        if (destroyed) {
+            closeQuietly(server);
             return;
         }
-        while (true) {
+        while (!destroyed) {
             LocalSocket socket;
             try {
                 socket = server.accept();
@@ -214,6 +271,7 @@ public final class RemoteInputService extends InputMethodService {
     }
 
     private void serve(LocalSocket socket) {
+        client = socket;
         try {
             int uid = socket.getPeerCredentials().getUid();
             if (uid != UID_SHELL && uid != UID_ROOT) {
@@ -246,6 +304,7 @@ public final class RemoteInputService extends InputMethodService {
         } catch (IOException e) {
             Log.d(TAG, "phone disconnected", e);
         } finally {
+            client = null;
             out = null;
             try {
                 socket.close();
@@ -265,6 +324,14 @@ public final class RemoteInputService extends InputMethodService {
             }
         } catch (IOException e) {
             Log.d(TAG, "send failed", e);
+        }
+    }
+
+    private static void closeQuietly(LocalServerSocket s) {
+        if (s == null) return;
+        try {
+            s.close();
+        } catch (IOException ignored) {
         }
     }
 

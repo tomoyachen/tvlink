@@ -9,6 +9,9 @@
 - 文字输入（v0.3）：电视上选中输入框时，手机自动弹出键盘，打的字实时同步到电视，支持中文
 - 电视画面（v0.2）：手机上实时显示电视画面，直接点、滑、多指操作；电视是横屏时手机自动横屏全屏；流畅 / 标准 / 高清三档
 
+- 断线重连：App 在后台被系统冻结会导致断线；回到前台先主动 ping 一次，断了就自动重连（重连期间遥控器保持在屏幕上并显示「正在重连…」，握手 3 秒没回应就快速重试，最多 4 次）
+- 诊断日志（仅诊断版）：右上角 ⋮ →「导出诊断日志」，把手机端连接日志（每一步握手都带时间）和电视最近的系统日志打成一个文本文件分享出去
+
 ## 工作原理
 - 手机端用 [dadb](https://github.com/mobile-dev-inc/dadb)（纯 Kotlin adb 客户端）直连电视的 adbd
 - 按键走 `injector` 模块：连接时把一个 5KB 的 dex 推到电视 `/data/local/tmp`，用 `app_process` 以 shell 身份常驻，
@@ -33,6 +36,10 @@
 ```bash
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+默认构建不带诊断日志。需要排查问题时，打带「导出诊断日志」的诊断版（版本号带 `-diag`，可直接覆盖安装）：
+```bash
+./gradlew assembleDebug -Pdiagnostics=true
 ```
 需要 JDK 17、Android SDK（platforms;android-36、build-tools;35.0.0）。`local.properties` 里写 `sdk.dir`。
 
