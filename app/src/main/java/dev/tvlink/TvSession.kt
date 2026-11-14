@@ -52,6 +52,32 @@ class TvSession(
     /** Fast once key presses go through the low-latency injector; `input keyevent` is used otherwise. */
     val keyMode: StateFlow<KeyMode> = _keyMode
 
+    private val _aerial = MutableStateFlow<AerialState>(AerialState.Unknown)
+
+    /**
+     * The Aerial launcher and its "开机自动打开 ADB" option on this TV. Looked up right after
+     * connecting (`am broadcast` takes a second or two on an old TV) and again when the menu opens.
+     */
+    val aerial: StateFlow<AerialState> = _aerial
+
+    /** A reconnect to the same TV starts from what the previous connection knew. */
+    fun inheritAerial(from: TvSession) {
+        if (_aerial.value == AerialState.Unknown) _aerial.compareAndSet(AerialState.Unknown, from.aerial.value)
+    }
+
+    /** Reads Aerial's state again; a failed read keeps what is known. */
+    fun refreshAerial() {
+        runCatching { AerialAdb.read(this) }
+            .onSuccess { keep -> _aerial.value = if (keep == null) AerialState.Absent else AerialState.Present(keep) }
+            .onFailure { Diag.w(TAG, "reading Aerial failed", it) }
+    }
+
+    /** On failure, reads the state again: Aerial may have been uninstalled since it was last seen. */
+    fun setKeepAdb(keep: Boolean): Result<Boolean> =
+        runCatching { AerialAdb.set(this, keep) }.getOrElse { Result.failure(it) }
+            .onSuccess { _aerial.value = AerialState.Present(it) }
+            .onFailure { refreshAerial() }
+
     private val _keyboardError = MutableStateFlow<String?>(null)
 
     /** Why "TVLink 远程输入" could not be installed or activated on the TV, or null. */
@@ -71,6 +97,7 @@ class TvSession(
             }
         }
         writer.scheduleWithFixedDelay(::heartbeat, HEARTBEAT_S, HEARTBEAT_S, TimeUnit.SECONDS)
+        thread(name = "tv-aerial", isDaemon = true) { refreshAerial() }
     }
 
     private fun startInjector(dex: File) {

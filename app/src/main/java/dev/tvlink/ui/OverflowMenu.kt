@@ -20,24 +20,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.LocalContext
-import dev.tvlink.AerialAdb
+import dev.tvlink.AerialState
 import dev.tvlink.BuildConfig
 import dev.tvlink.Diag
 import dev.tvlink.Diagnostics
 import dev.tvlink.LinkState
 import dev.tvlink.TvLink
+import dev.tvlink.TvSession
 import dev.tvlink.TvSurvey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Top bar "⋮" menu. On the remote screen ([onOpenApps] given): "应用管理", and "开机自动打开 ADB" when
- * the Aerial launcher is on the TV (see [AerialAdb]). In diagnostic builds (-Pdiagnostics=true) also
+ * Top bar "⋮" menu. On the remote screen ([onOpenApps] given, [tv] the TV it shows): "应用管理", and
+ * "开机自动打开 ADB" when the Aerial launcher is on the TV (see [dev.tvlink.AerialAdb]). In diagnostic builds (-Pdiagnostics=true) also
  * "读取电视信息" (read-only TV survey) and "导出诊断日志".
  */
 @Composable
-fun OverflowMenu(onOpenApps: (() -> Unit)? = null) {
+fun OverflowMenu(onOpenApps: (() -> Unit)? = null, tv: TvSession? = null) {
     if (onOpenApps == null && !BuildConfig.DIAGNOSTICS) return
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -45,17 +46,13 @@ fun OverflowMenu(onOpenApps: (() -> Unit)? = null) {
     IconButton(onClick = { open = true }) { Icon(Icons.Default.MoreVert, contentDescription = "更多") }
     val session = (TvLink.state.collectAsState().value as? LinkState.Connected)?.session
     val connected = session != null
-    // Aerial's keep_adb, null when Aerial is not on the TV. Read again each time the menu opens:
-    // Aerial ends it by itself when ADB is switched off in the TV's settings.
-    var keepAdb by remember(session) { mutableStateOf<Boolean?>(null) }
+    // The TV shown on the remote (its session is the dropped one while reconnecting).
+    val aerial = tv?.aerial?.collectAsState()?.value ?: AerialState.Unknown
     var keepAdbBusy by remember { mutableStateOf(false) }
-    if (onOpenApps != null && session != null) {
-        LaunchedEffect(session, open) {
-            if (open || keepAdb == null) {
-                keepAdb = withContext(Dispatchers.IO) { runCatching { AerialAdb.read(session) }.getOrNull() }
-            }
-        }
-    }
+    if (open && session != null) LaunchedEffect(session) { withContext(Dispatchers.IO) { session.refreshAerial() } }
+    // Settled when the menu opens and kept while it is open: a popup stays where it opened, so an
+    // item coming or going while it is open would leave the menu misplaced.
+    val showKeepAdb = remember(open) { aerial is AerialState.Present }
     DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
         if (onOpenApps != null) {
             DropdownMenuItem(
@@ -66,26 +63,28 @@ fun OverflowMenu(onOpenApps: (() -> Unit)? = null) {
                     onOpenApps()
                 },
             )
-            val keep = keepAdb
-            if (session != null && keep != null) {
+            if (showKeepAdb) {
+                val keep = (aerial as? AerialState.Present)?.keepAdb == true
                 DropdownMenuItem(
                     text = { Text("开机自动打开 ADB") },
                     trailingIcon = { Switch(checked = keep, onCheckedChange = null, modifier = Modifier.scale(0.8f)) },
-                    enabled = !keepAdbBusy,
+                    enabled = session != null && aerial is AerialState.Present && !keepAdbBusy,
                     onClick = {
+                        val s = session ?: return@DropdownMenuItem
                         keepAdbBusy = true
                         scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                runCatching { AerialAdb.set(session, !keep) }.getOrElse { Result.failure(it) }
-                            }
+                            val result = withContext(Dispatchers.IO) { s.setKeepAdb(!keep) }
                             keepAdbBusy = false
                             result.onSuccess {
-                                keepAdb = it
-                                val text = if (it) "已开启，开机后自动打开 ADB" else "已关闭"
-                                Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+                                Toast.makeText(context, if (it) "已开启，开机后自动打开 ADB" else "已关闭", Toast.LENGTH_LONG).show()
                             }.onFailure {
                                 Diag.w("AerialAdb", "set failed", it)
-                                Toast.makeText(context, "设置失败：${it.message}", Toast.LENGTH_LONG).show()
+                                if (s.aerial.value == AerialState.Absent) {
+                                    open = false
+                                    Toast.makeText(context, "电视上已没有 Aerial", Toast.LENGTH_LONG).show()
+                                } else {
+                                    Toast.makeText(context, "设置失败：${it.message}", Toast.LENGTH_LONG).show()
+                                }
                             }
                         }
                     },

@@ -38,3 +38,10 @@ object AerialAdb {
     internal fun parse(broadcastOutput: String): Boolean? =
         Regex("""keep_adb=(true|false)""").find(broadcastOutput)?.groupValues?.get(1)?.toBooleanStrict()
 }
+
+/** Aerial on one TV: not looked for yet, not there, or there with its keep_adb option. */
+sealed interface AerialState {
+    data object Unknown : AerialState
+    data object Absent : AerialState
+    data class Present(val keepAdb: Boolean) : AerialState
+}

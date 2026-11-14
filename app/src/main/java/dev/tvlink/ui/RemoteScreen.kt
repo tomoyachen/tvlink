@@ -147,7 +147,7 @@ fun RemoteScreen(
                         Icon(Icons.Default.Add, contentDescription = "安装 APK")
                     }
                     IconButton(onClick = TvLink::disconnect) { Icon(Icons.Default.Close, contentDescription = "断开") }
-                    OverflowMenu(onOpenApps)
+                    OverflowMenu(onOpenApps, session)
                 },
             )
         },
