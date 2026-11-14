@@ -2,6 +2,10 @@ package dev.tvlink.ime;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.ResolveInfo;
+import android.content.pm.PackageManager;
 import android.inputmethodservice.AbstractInputMethodService.AbstractInputMethodImpl;
 import android.inputmethodservice.InputMethodService;
 import android.net.LocalServerSocket;
@@ -25,6 +29,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
+import java.util.List;
 
 /**
  * "TVLink 远程输入": the TV's keyboard while the phone is connected. It has no keyboard of its own;
@@ -35,6 +40,7 @@ import java.nio.charset.Charset;
  *                 SET <b64>       replace the focused field's text
  *                 ENTER           the field's action (search / go / done) or Enter
  *                 BYE             switch back to the TV's own keyboard now
+ *                 APPS <id>       list installed apps (see sendApps)
  *   TV -> phone:  FOCUS <inputType> <imeOptions> <b64 current text>
  *                 BLUR
  *
@@ -134,8 +140,26 @@ public final class RemoteInputService extends InputMethodService {
         super.onStartInput(attribute, restarting);
         boolean isText = attribute != null && (attribute.inputType & InputType.TYPE_MASK_CLASS) != InputType.TYPE_NULL;
         editor = isText ? attribute : null;
-        if (isText) {
-            send("FOCUS " + attribute.inputType + " " + attribute.imeOptions + " " + b64(currentText()));
+        if (isText) sendFocus(attribute);
+    }
+
+    /** FOCUS for [field]; a password field's existing text is not sent off the TV. */
+    private void sendFocus(EditorInfo field) {
+        CharSequence text = isPassword(field.inputType) ? "" : currentText();
+        send("FOCUS " + field.inputType + " " + field.imeOptions + " " + b64(text));
+    }
+
+    private static boolean isPassword(int inputType) {
+        int variation = inputType & InputType.TYPE_MASK_VARIATION;
+        switch (inputType & InputType.TYPE_MASK_CLASS) {
+            case InputType.TYPE_CLASS_TEXT:
+                return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                        || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            case InputType.TYPE_CLASS_NUMBER:
+                return variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+            default:
+                return false;
         }
     }
 
@@ -170,7 +194,71 @@ public final class RemoteInputService extends InputMethodService {
             enter();
         } else if ("BYE".equals(command)) {
             switchToPrevious();
+        } else if ("APPS".equals(command)) {
+            final String id = arg;
+            Thread lister = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    sendApps(id);
+                }
+            }, "tvlink-ime-apps");
+            lister.setDaemon(true);
+            lister.start();
         }
+    }
+
+    /** The launcher the Home key opens, or null if none is set as default (the system would ask). */
+    private static String defaultHome(PackageManager pm) {
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            ResolveInfo info = pm.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
+            if (info == null || info.activityInfo == null) return null;
+            String pkg = info.activityInfo.packageName;
+            return "android".equals(pkg) ? null : pkg; // "android" = the chooser, i.e. no default
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private final Object appsLock = new Object();
+
+    /**
+     * Lists installed apps with their real labels for the phone's app manager (adb alone cannot read
+     * labels on old Android): APPS_BEGIN <id>, then one line per app
+     * APP <package> <system 0|1> <enabled 0|1> <b64 label>, then HOME <package> for the default
+     * launcher (if any), then APPS_END <id>. The id lets the phone ignore the late reply to a request
+     * it gave up on; replies never interleave.
+     */
+    private void sendApps(String id) {
+        synchronized (appsLock) {
+            send("APPS_BEGIN " + id);
+            listApps();
+            send("APPS_END " + id);
+        }
+    }
+
+    private void listApps() {
+        PackageManager pm = getPackageManager();
+        int matchDisabled = 0x200; // GET_DISABLED_COMPONENTS / MATCH_DISABLED_COMPONENTS
+        List<ApplicationInfo> apps;
+        try {
+            apps = pm.getInstalledApplications(matchDisabled);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot list apps", e);
+            return;
+        }
+        for (ApplicationInfo app : apps) {
+            boolean system = (app.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+            CharSequence label;
+            try {
+                label = app.loadLabel(pm);
+            } catch (RuntimeException e) {
+                label = app.packageName;
+            }
+            send("APP " + app.packageName + " " + (system ? 1 : 0) + " " + (app.enabled ? 1 : 0) + " " + b64(label));
+        }
+        String home = defaultHome(pm);
+        if (home != null) send("HOME " + home);
     }
 
     private CharSequence currentText() {
@@ -285,9 +373,7 @@ public final class RemoteInputService extends InputMethodService {
                 @Override
                 public void run() {
                     // A field may already be focused when the phone (re)connects.
-                    if (editor != null) {
-                        send("FOCUS " + editor.inputType + " " + editor.imeOptions + " " + b64(currentText()));
-                    }
+                    if (editor != null) sendFocus(editor);
                 }
             });
             BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), UTF8));

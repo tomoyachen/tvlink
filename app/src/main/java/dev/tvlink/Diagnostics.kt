@@ -21,17 +21,33 @@ object Diagnostics {
 
     suspend fun shareIntent(context: Context): Intent = withContext(Dispatchers.IO) {
         val now = Date()
+        shareText(context, "tvlink-diagnostics", now, "导出诊断日志", build(context, now))
+    }
+
+    /** Writes [content] to a cache file and returns a share-sheet intent for it. */
+    fun shareText(context: Context, namePrefix: String, now: Date, chooserTitle: String, content: String): Intent {
         val dir = File(context.cacheDir, "diag").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
-        val file = File(dir, "tvlink-diagnostics-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now) + ".txt")
-        file.writeText(build(context, now))
+        val file = File(dir, namePrefix + "-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now) + ".txt")
+        file.writeText(content)
         val uri = FileProvider.getUriForFile(context, "dev.tvlink.files", file)
         val send = Intent(Intent.ACTION_SEND)
             .setType("text/plain")
             .putExtra(Intent.EXTRA_STREAM, uri)
             .putExtra(Intent.EXTRA_SUBJECT, file.name)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        Intent.createChooser(send, "导出诊断日志")
+        return Intent.createChooser(send, chooserTitle)
+    }
+
+    /** Runs a shell command on the TV, giving up after [timeoutS] seconds. */
+    fun execWithTimeout(session: TvSession, command: String, timeoutS: Long): String {
+        val task = FutureTask { session.exec(command) }
+        thread(name = "tv-exec", isDaemon = true) { task.run() }
+        return try {
+            task.get(timeoutS, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            "(failed: $e)"
+        }
     }
 
     private fun build(context: Context, now: Date): String = buildString {
@@ -51,13 +67,7 @@ object Diagnostics {
     /** The TV's recent system log, read over the live adb connection (if there is one). */
     private fun tvLog(): String {
         val session = TvLink.session ?: return "(not connected to a TV)"
-        val task = FutureTask { session.exec("logcat -d -v threadtime -t $TV_LOG_LINES") }
-        thread(name = "tv-logcat", isDaemon = true) { task.run() }
-        return try {
-            task.get(TV_LOG_TIMEOUT_S, TimeUnit.SECONDS)
-        } catch (e: Exception) {
-            "(could not read the TV log: $e)"
-        }
+        return execWithTimeout(session, "logcat -d -v threadtime -t $TV_LOG_LINES", TV_LOG_TIMEOUT_S)
     }
 
     private fun LinkState.describe(): String = when (this) {

@@ -254,13 +254,31 @@ object TvLink {
 
     fun key(code: Int, long: Boolean = false) = session?.key(code, long)
 
+    /**
+     * Restarts the TV and leaves the connection (the TV drops it anyway). The TV's own keyboard is
+     * put back first: after the reboot nothing would switch it back from TVLink's until the phone
+     * connects again.
+     */
+    fun reboot() {
+        val old = session ?: return
+        Diag.i(TAG, "reboot by user")
+        invalidate()
+        _state.value = LinkState.Idle
+        _messages.tryEmit("电视正在重启")
+        val before = closing
+        closing = scope.launch {
+            before?.join()
+            old.reboot()
+        }
+    }
+
     /** Receives an APK (share sheet, "open with", or picker). Installs now if connected, else after connecting. */
     fun installFromUri(uri: Uri) {
         scope.launch {
             val apk = try {
                 ApkFile.fromUri(app, uri)
             } catch (e: SecurityException) {
-                _messages.tryEmit("无法读取该文件，请先保存再用 + 选择")
+                _messages.tryEmit("读不到文件，先存到手机再用 + 选择")
                 return@launch
             } catch (e: Exception) {
                 _messages.tryEmit(e.message ?: "无法读取 APK")
@@ -276,7 +294,7 @@ object TvLink {
         val s = session ?: return
         scope.launch {
             val ok = runCatching { s.launch(pkg) }.getOrDefault(false)
-            if (!ok) _messages.tryEmit("该应用没有可打开的界面")
+            if (!ok) _messages.tryEmit("这个应用没有界面")
             _install.value = null
         }
     }
@@ -388,7 +406,7 @@ object TvLink {
             chain.any { it is AdbAuthException } -> "电视拒绝了连接"
             isConnectionRefused(e) -> REFUSED_MESSAGE
             chain.any { it is SocketTimeoutException } && chain.any { it.message?.contains("handshake") == true } ->
-                if (askedApproval) "未在电视上点「允许」" else "电视无响应：可能还残留着上次的连接。可在电视设置里关闭再打开「ADB 调试」，或重启电视"
+                if (askedApproval) "未在电视上点「允许」" else "电视无响应：在电视上关掉再打开「ADB 调试」，或重启电视"
             // On Android, "no route to host" also surfaces as ConnectException, so this must come after the refused check.
             chain.any { it is ConnectException || it is NoRouteToHostException || it is UnknownHostException || it is SocketTimeoutException } ->
                 OFFLINE_MESSAGE
@@ -409,8 +427,8 @@ object TvLink {
 
     private fun explainInstallError(raw: String): String {
         val hint = when {
-            "UPDATE_INCOMPATIBLE" in raw -> "签名不一致，请先卸载电视上的旧版本"
-            "VERSION_DOWNGRADE" in raw -> "电视上的版本更高，请先卸载"
+            "UPDATE_INCOMPATIBLE" in raw -> "签名不一致，先卸载电视上的旧版"
+            "VERSION_DOWNGRADE" in raw -> "电视上版本更高，先卸载"
             "INSUFFICIENT_STORAGE" in raw -> "电视存储空间不足"
             "NO_MATCHING_ABIS" in raw -> "不支持电视的 CPU 架构"
             "OLDER_SDK" in raw -> "电视系统版本过低"

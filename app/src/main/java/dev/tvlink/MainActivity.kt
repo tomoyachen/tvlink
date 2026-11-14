@@ -13,6 +13,7 @@ import dev.tvlink.ui.TvLinkApp
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        Diag.i("MainActivity", "onCreate" + if (savedInstanceState != null) " (recreated)" else "")
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent { TvLinkApp() }

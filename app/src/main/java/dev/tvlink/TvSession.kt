@@ -12,6 +12,7 @@ import okio.source
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -193,7 +194,6 @@ class TvSession(
         if (result is SyncResult.Failure) error("push $remotePath: ${result.reason}")
     }
 
-    /** Blocking: installs and activates the TV-side IME. */
     private val keyboardStarting = AtomicBoolean(false)
 
     /**
@@ -225,6 +225,20 @@ class TvSession(
         } finally {
             keyboardStarting.set(false)
         }
+    }
+
+    /** Puts the TV's keyboard back, asks adbd to reboot, then closes. */
+    fun reboot() {
+        runCatching { _remoteInput.value?.close(restoreKeyboard = true) }
+        _remoteInput.value = null
+        // adbd answers "reboot:" by restarting; the stream ends when the TV goes. Give it a few
+        // seconds, then close regardless (closing unblocks the read).
+        val request = thread(name = "tv-reboot", isDaemon = true) {
+            runCatching { dadb.open("reboot:").use { it.source.readUtf8() } }
+                .onFailure { Diag.i("TvSession", "reboot stream ended: $it") }
+        }
+        request.join(REBOOT_WAIT_MS)
+        close(restoreKeyboard = false)
     }
 
     /**
@@ -296,8 +310,11 @@ class TvSession(
                 }
                 // Also keeps data flowing so idle reads never hit the socket timeout.
                 writeLine(stream, "p")
-            } else {
-                exec("echo")
+            } else if (!ping(COMPAT_HEARTBEAT_TIMEOUT_MS)) {
+                // Bounded: a plain exec on a half-open connection would hold the writer (and every
+                // key press queued behind it) for the whole socket timeout.
+                Diag.w(TAG, "heartbeat: no answer")
+                lost(LOST_MESSAGE)
             }
         } catch (e: Exception) {
             Diag.w(TAG, "heartbeat failed", e)
@@ -307,13 +324,17 @@ class TvSession(
 
     private fun submit(block: () -> Unit) {
         if (closed.get()) return
-        writer.execute {
-            try {
-                block()
-            } catch (e: Exception) {
-                Diag.w(TAG, "command failed", e)
-                lost(LOST_MESSAGE)
+        try {
+            writer.execute {
+                try {
+                    block()
+                } catch (e: Exception) {
+                    Diag.w(TAG, "command failed", e)
+                    lost(LOST_MESSAGE)
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            // Closed between the check above and here.
         }
     }
 
@@ -336,5 +357,7 @@ class TvSession(
         const val REGULAR_FILE_0644 = 0x81A4 // S_IFREG | 0644
         const val INJECTOR_START_S = 30L
         const val HEARTBEAT_S = 15L
+        const val REBOOT_WAIT_MS = 5_000L
+        const val COMPAT_HEARTBEAT_TIMEOUT_MS = 5_000L
     }
 }

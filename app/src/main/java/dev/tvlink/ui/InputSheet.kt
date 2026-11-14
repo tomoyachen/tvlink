@@ -93,10 +93,15 @@ private fun imeAction(imeOptions: Int): FieldAction = when (imeOptions and Edito
 }
 
 private fun isPassword(inputType: Int): Boolean {
+    // Variations only mean something within their class: TYPE_NUMBER_VARIATION_PASSWORD has the same
+    // value as TYPE_TEXT_VARIATION_URI, so a URL box must not be taken for a PIN field.
     val variation = inputType and EditorInfo.TYPE_MASK_VARIATION
-    return variation == EditorInfo.TYPE_TEXT_VARIATION_PASSWORD ||
-        variation == EditorInfo.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
-        variation == EditorInfo.TYPE_NUMBER_VARIATION_PASSWORD
+    return when (inputType and EditorInfo.TYPE_MASK_CLASS) {
+        EditorInfo.TYPE_CLASS_TEXT -> variation == EditorInfo.TYPE_TEXT_VARIATION_PASSWORD ||
+            variation == EditorInfo.TYPE_TEXT_VARIATION_WEB_PASSWORD
+        EditorInfo.TYPE_CLASS_NUMBER -> variation == EditorInfo.TYPE_NUMBER_VARIATION_PASSWORD
+        else -> false
+    }
 }
 
 private fun isMultiLine(inputType: Int) = inputType and EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE != 0

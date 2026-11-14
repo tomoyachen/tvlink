@@ -8,6 +8,7 @@ import dev.tvlink.TvSession
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.random.Random
@@ -194,13 +195,17 @@ class ScrcpyMirror(
             putInt(0) // action button
             putInt(0) // buttons
         }.array()
-        controlWriter.execute {
-            val stream = control ?: return@execute
-            try {
-                stream.sink.write(message).flush()
-            } catch (e: Exception) {
-                Diag.w(TAG, "control write failed", e)
+        try {
+            controlWriter.execute {
+                val stream = control ?: return@execute
+                try {
+                    stream.sink.write(message).flush()
+                } catch (e: Exception) {
+                    Diag.w(TAG, "control write failed", e)
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            // stop() ran between the check above and here; the touch has nowhere to go.
         }
     }
 

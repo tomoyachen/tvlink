@@ -95,7 +95,7 @@ fun DevicesScreen(state: LinkState, install: InstallState?) {
         }
     }
 
-    Scaffold(topBar = { TopAppBar(title = { Text("TVLink") }, actions = { DiagnosticsMenu() }) }) { padding ->
+    Scaffold(topBar = { TopAppBar(title = { Text("TVLink") }, actions = { OverflowMenu() }) }) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -206,7 +206,7 @@ private fun ConnectingCard(state: LinkState.Connecting) {
                     style = MaterialTheme.typography.titleSmall,
                 )
                 if (state.waitingForApproval) {
-                    Text("请在电视弹窗中点「允许」", style = MaterialTheme.typography.bodySmall)
+                    Text("在电视上点「允许」", style = MaterialTheme.typography.bodySmall)
                 }
             }
             TextButton(onClick = TvLink::cancelConnect) { Text("取消") }

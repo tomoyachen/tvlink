@@ -3,6 +3,9 @@
 
     <!-- Android 11+: switching back to the TV's own keyboard fails with "Unknown id" unless
          the other input methods are visible to this package. -->
+    <!-- Android 11+: lets "APPS" list every installed app for the phone's app manager. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
     <queries>
         <intent>
             <action android:name="android.view.InputMethod" />

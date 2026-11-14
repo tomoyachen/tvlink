@@ -5,6 +5,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,10 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -50,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +61,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -82,7 +84,13 @@ private val APK_TYPES = arrayOf("application/vnd.android.package-archive", "appl
  * [reconnecting]: the connection dropped and is being restored automatically. The remote stays
  * on screen, dimmed and ignoring taps, under a "正在重连…" bar, instead of flashing away.
  */
-fun RemoteScreen(session: TvSession, install: InstallState?, onMirror: () -> Unit, reconnecting: Boolean = false) {
+fun RemoteScreen(
+    session: TvSession,
+    install: InstallState?,
+    onMirror: () -> Unit,
+    onOpenApps: () -> Unit,
+    reconnecting: Boolean = false,
+) {
     val pickApk = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(TvLink::installFromUri)
     }
@@ -132,12 +140,11 @@ fun RemoteScreen(session: TvSession, install: InstallState?, onMirror: () -> Uni
                     }
                 },
                 actions = {
-                    TextButton(onClick = onMirror, enabled = !reconnecting) { Text("电视画面") }
                     IconButton(onClick = { pickApk.launch(APK_TYPES) }, enabled = !reconnecting) {
                         Icon(Icons.Default.Add, contentDescription = "安装 APK")
                     }
                     IconButton(onClick = TvLink::disconnect) { Icon(Icons.Default.Close, contentDescription = "断开") }
-                    DiagnosticsMenu()
+                    OverflowMenu(onOpenApps)
                 },
             )
         },
@@ -153,24 +160,37 @@ fun RemoteScreen(session: TvSession, install: InstallState?, onMirror: () -> Uni
         ) {
             if (install != null) InstallCard(install)
 
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            KeyRow {
                 PowerKey()
+                CircleButton(RemoteIcons.Touch, "触控", onClick = onMirror)
+            }
+
+            DPad()
+
+            KeyRow {
                 RoundKey(KeyEvent.KEYCODE_MENU, icon = Icons.Default.Menu, label = "菜单", hold = Hold.LongPress)
                 RoundKey(KeyEvent.KEYCODE_HOME, icon = Icons.Default.Home, label = "主页", hold = Hold.LongPress)
                 RoundKey(KeyEvent.KEYCODE_BACK, icon = Icons.AutoMirrored.Filled.ArrowBack, label = "返回", hold = Hold.LongPress)
             }
 
-            DPad()
-
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                PillKey(KeyEvent.KEYCODE_VOLUME_DOWN, "音量 −", hold = Hold.Repeat)
-                PillKey(KeyEvent.KEYCODE_VOLUME_MUTE, "静音")
-                PillKey(KeyEvent.KEYCODE_VOLUME_UP, "音量 +", hold = Hold.Repeat)
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                PillKey(KeyEvent.KEYCODE_MEDIA_REWIND, "快退", hold = Hold.Repeat)
-                PillKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "播放/暂停", icon = Icons.Default.PlayArrow)
-                PillKey(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, "快进", hold = Hold.Repeat)
+            // Volume and media keys, folded away until asked for; once shown they stay.
+            var moreKeys by rememberSaveable { mutableStateOf(false) }
+            if (moreKeys) {
+                KeyRow {
+                    RoundKey(KeyEvent.KEYCODE_VOLUME_DOWN, icon = RemoteIcons.VolumeDown, label = "音量 −", hold = Hold.Repeat)
+                    RoundKey(KeyEvent.KEYCODE_VOLUME_MUTE, icon = RemoteIcons.VolumeOff, label = "静音")
+                    RoundKey(KeyEvent.KEYCODE_VOLUME_UP, icon = RemoteIcons.VolumeUp, label = "音量 +", hold = Hold.Repeat)
+                }
+                KeyRow {
+                    RoundKey(KeyEvent.KEYCODE_MEDIA_REWIND, icon = RemoteIcons.FastRewind, label = "快退", hold = Hold.Repeat)
+                    RoundKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, icon = RemoteIcons.PlayPause, label = "播放/暂停")
+                    RoundKey(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, icon = RemoteIcons.FastForward, label = "快进", hold = Hold.Repeat)
+                }
+            } else {
+                TextButton(onClick = { moreKeys = true }) {
+                    Text("展开")
+                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.padding(start = 4.dp).size(18.dp))
+                }
             }
 
             if (!reconnecting) KeyboardStatus(session)
@@ -214,34 +234,66 @@ private val BlockTouches = Modifier.pointerInput(Unit) {
     }
 }
 
-/** Power puts the TV into standby (and drops the connection), so it asks first. */
+/** A round top-row button that does something on the phone rather than send a key. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PowerKey() {
-    var confirming by remember { mutableStateOf(false) }
+private fun CircleButton(icon: ImageVector, label: String, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
+    val haptic = LocalHapticFeedback.current
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Surface(
-            onClick = { confirming = true },
             shape = CircleShape,
             color = MaterialTheme.colorScheme.secondaryContainer,
-            modifier = Modifier.size(60.dp),
+            modifier = Modifier.size(60.dp).clip(CircleShape).combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick?.let { long ->
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        long()
+                    }
+                },
+            ),
         ) {
-            Box(contentAlignment = Alignment.Center) { Text("电源", style = MaterialTheme.typography.labelMedium) }
+            Box(contentAlignment = Alignment.Center) { Icon(icon, contentDescription = label) }
         }
-    }
-    if (confirming) {
-        AlertDialog(
-            onDismissRequest = { confirming = false },
-            title = { Text("关闭电视？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirming = false
-                    TvLink.key(KeyEvent.KEYCODE_POWER)
-                }) { Text("关机") }
-            },
-            dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } },
-        )
+        Text(label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 4.dp))
     }
 }
+
+/**
+ * Power: a tap puts the TV into standby (and drops the connection), so it asks first. Holding it
+ * offers 重启 too.
+ */
+@Composable
+private fun PowerKey() {
+    var dialog by remember { mutableStateOf<PowerDialog?>(null) }
+    CircleButton(RemoteIcons.Power, "电源", onClick = { dialog = PowerDialog.Off }, onLongClick = { dialog = PowerDialog.Choose })
+    val shown = dialog ?: return
+    val close = { dialog = null }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(if (shown == PowerDialog.Off) "关闭电视？" else "电源") },
+        text = if (shown == PowerDialog.Choose) {
+            { Text("重启后 ADB 可能关闭，需在电视上重新打开。") }
+        } else null,
+        confirmButton = {
+            Row {
+                if (shown == PowerDialog.Choose) {
+                    TextButton(onClick = {
+                        close()
+                        TvLink.reboot()
+                    }) { Text("重启") }
+                }
+                TextButton(onClick = {
+                    close()
+                    TvLink.key(KeyEvent.KEYCODE_POWER)
+                }) { Text("关机") }
+            }
+        },
+        dismissButton = { TextButton(onClick = close) { Text("取消") } },
+    )
+}
+
+private enum class PowerDialog { Off, Choose }
 
 @Composable
 private fun RoundKey(code: Int, icon: ImageVector? = null, label: String, hold: Hold = Hold.None, size: Dp = 60.dp) {
@@ -253,11 +305,14 @@ private fun RoundKey(code: Int, icon: ImageVector? = null, label: String, hold: 
     }
 }
 
+/** Three round keys in the columns every row of the remote uses. */
 @Composable
-private fun PillKey(code: Int, label: String, icon: ImageVector? = null, hold: Hold = Hold.None) {
-    KeyButton(code, hold, RoundedCornerShape(24.dp), Modifier.height(48.dp).width(96.dp)) {
-        if (icon != null) Icon(icon, contentDescription = label) else Text(label, style = MaterialTheme.typography.labelLarge)
-    }
+private fun KeyRow(content: @Composable () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) { content() }
 }
 
 /**

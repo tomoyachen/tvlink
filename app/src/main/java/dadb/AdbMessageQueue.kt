@@ -35,4 +35,6 @@ internal class AdbMessageQueue(private val adbReader: AdbReader) : AutoCloseable
     }
 
     override fun isCloseCommand(message: AdbMessage) = message.command == Constants.CMD_CLSE
+
+    override fun isWriteAck(message: AdbMessage) = message.command == Constants.CMD_OKAY
 }

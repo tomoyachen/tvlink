@@ -49,6 +49,7 @@ internal class AdbConnection internal constructor(
             adbWriter.writeOpen(localId, destination)
             val message = messageQueue.take(localId, Constants.CMD_OKAY)
             val remoteId = message.arg0
+            messageQueue.markEstablished(localId)
             return AdbStreamImpl(messageQueue, adbWriter, maxPayloadSize, localId, remoteId)
         } catch (e: AdbStreamClosed) {
             // adbd answered A_OPEN with A_CLSE: it refused this service. Connection is still alive.

@@ -41,7 +41,7 @@ fun TvLinkApp() {
     MaterialTheme(colorScheme = colors) {
         val state by TvLink.state.collectAsState()
         val install by TvLink.install.collectAsState()
-        var mirroring by rememberSaveable { mutableStateOf(false) }
+        var page by rememberSaveable { mutableStateOf(Page.Remote) }
         // Declared before the screens so the TV picture's own back handler (and sheets) win over it.
         DoubleBackToExit()
         // While a dropped connection is being restored, keep showing the remote (dimmed) rather
@@ -56,15 +56,21 @@ fun TvLinkApp() {
         // same screen (no teardown and rebuild) when the session underneath it is replaced.
         val remoteSession = connected ?: reconnectingFrom
         if (remoteSession != null) {
-            if (mirroring && connected != null) {
-                key(connected) { MirrorScreen(connected, onExit = { mirroring = false }) }
-            } else {
-                RemoteScreen(remoteSession, install, onMirror = { mirroring = true }, reconnecting = connected == null)
+            when {
+                page == Page.Mirror && connected != null ->
+                    key(connected) { MirrorScreen(connected, onExit = { page = Page.Remote }) }
+                page == Page.Apps -> AppsScreen(connected, onBack = { page = Page.Remote })
+                else -> RemoteScreen(
+                    remoteSession, install,
+                    onMirror = { page = Page.Mirror },
+                    onOpenApps = { page = Page.Apps },
+                    reconnecting = connected == null,
+                )
             }
             if (connected != null) TvKeyboard(connected)
         } else {
-            // Leaving the connection also leaves mirroring.
-            if (mirroring) LaunchedEffect(Unit) { mirroring = false }
+            // Leaving the connection also leaves the TV picture and app pages.
+            if (page != Page.Remote) LaunchedEffect(Unit) { page = Page.Remote }
             DevicesScreen(state, install)
         }
     }
@@ -90,10 +96,13 @@ private fun DoubleBackToExit() {
             (context as Activity).finish()
         } else {
             lastBackAt = now
-            Toast.makeText(context, "再次侧滑退出应用", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "再滑一次退出", Toast.LENGTH_SHORT).show()
         }
     }
 }
 
 private const val EXIT_WINDOW_MS = 2_000L
 
+
+/** Screens shown while connected. */
+private enum class Page { Remote, Mirror, Apps }
