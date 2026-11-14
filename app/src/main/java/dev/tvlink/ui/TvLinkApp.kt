@@ -1,15 +1,10 @@
 package dev.tvlink.ui
 
-import android.Manifest
 import android.app.Activity
-import android.content.Context
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -27,8 +22,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import androidx.core.content.ContextCompat
-import dev.tvlink.ConnectionService
 import dev.tvlink.LinkState
 import dev.tvlink.TvLink
 import dev.tvlink.TvSession
@@ -51,7 +44,6 @@ fun TvLinkApp() {
         var mirroring by rememberSaveable { mutableStateOf(false) }
         // Declared before the screens so the TV picture's own back handler (and sheets) win over it.
         DoubleBackToExit()
-        AskNotificationPermissionOnce(connected = state is LinkState.Connected)
         // While a dropped connection is being restored, keep showing the remote (dimmed) rather
         // than flashing to the device list; mirroring resumes on the new session afterwards.
         val reconnectingFrom = when (val s = state) {
@@ -105,26 +97,3 @@ private fun DoubleBackToExit() {
 
 private const val EXIT_WINDOW_MS = 2_000L
 
-/**
- * The "已连接" notification of the connection service needs this permission on Android 13+.
- * Asked once, at the first connection; without it the service still keeps the connection alive.
- */
-@Composable
-private fun AskNotificationPermissionOnce(connected: Boolean) {
-    if (Build.VERSION.SDK_INT < 33) return
-    val context = LocalContext.current
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        // The service posted its notification before the permission existed, and the system
-        // dropped it; post it again now that it can be shown.
-        if (granted) TvLink.session?.let { ConnectionService.start(context, it.info.model) }
-    }
-    LaunchedEffect(connected) {
-        if (!connected) return@LaunchedEffect
-        val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED
-        if (granted || prefs.getBoolean("asked_notifications", false)) return@LaunchedEffect
-        prefs.edit().putBoolean("asked_notifications", true).apply()
-        launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
-    }
-}

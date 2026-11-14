@@ -32,6 +32,7 @@ public final class Injector {
     // ASYNC drops keys when focus moves mid-burst (e.g. the first typed letter pops up the IME).
     private static final int INJECT_MODE_WAIT_FOR_FINISH = 2;
     private static final long LONG_PRESS_MS = 700;
+    private static final long TICK_MS = 5_000;
 
     private static Object inputManager;
     private static Method injectInputEvent;
@@ -45,6 +46,7 @@ public final class Injector {
             System.exit(1);
         }
         reply("READY");
+        startTicking();
         try {
             BufferedReader in = new BufferedReader(new InputStreamReader(System.in, "UTF-8"));
             String line;
@@ -79,6 +81,30 @@ public final class Injector {
         inputManager = manager;
         injectInputEvent = manager.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
         charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+    }
+
+    /**
+     * Writes "tick" every few seconds. If the phone vanished without closing the connection (its
+     * system killed the app's network), the old TV's adbd keeps that connection as alive and ignores
+     * every new handshake. Sending data is what makes the TV notice: the phone answers with a reset,
+     * and adbd drops the dead connection, so the phone can connect again within seconds.
+     */
+    private static void startTicking() {
+        Thread ticker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (true) {
+                    try {
+                        Thread.sleep(TICK_MS);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    reply("tick");
+                }
+            }
+        }, "tick");
+        ticker.setDaemon(true);
+        ticker.start();
     }
 
     private static void handle(String line) throws Exception {

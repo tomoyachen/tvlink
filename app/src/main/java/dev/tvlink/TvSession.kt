@@ -1,5 +1,6 @@
 package dev.tvlink
 
+import dadb.AdbConnectionClosedException
 import dadb.AdbStream
 import dadb.AdbStreamOpenException
 import dadb.Dadb
@@ -83,7 +84,8 @@ class TvSession(
                 while (true) {
                     val line = stream.source.readUtf8Line()?.trim() ?: break
                     when {
-                        line == "pong" -> lastPong = System.currentTimeMillis()
+                        // "tick" is the TV-side heartbeat (see Injector.startTicking); it also proves the TV is alive.
+                        line == "pong" || line == "tick" -> lastPong = System.currentTimeMillis()
                         line == "READY" -> { ready.set(true); settled.countDown() }
                         line.startsWith("FAIL") -> { Diag.w(TAG, "injector: $line"); settled.countDown() }
                         else -> Diag.d(TAG, "injector: $line")
@@ -91,6 +93,13 @@ class TvSession(
                 }
             } catch (e: Exception) {
                 Diag.d(TAG, "injector stream ended", e)
+                // The whole connection died (not just the injector): reconnect now instead of waiting
+                // for the next heartbeat to find out.
+                if (e is AdbConnectionClosedException && injector === stream && !closed.get()) {
+                    settled.countDown()
+                    lost(LOST_MESSAGE)
+                    return@thread
+                }
             }
             settled.countDown()
             if (injector === stream) {

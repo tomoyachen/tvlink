@@ -84,23 +84,9 @@ object TvLink {
         _devices.value = store.all()
         // RSA key generation takes a moment; do it before the first connect.
         scope.launch { keyPair() }
-        // Hold a foreground service for as long as a connection is live or being restored.
-        scope.launch {
-            _state.collect { s ->
-                when {
-                    s is LinkState.Connected -> ConnectionService.start(app, s.session.info.model)
-                    s is LinkState.Connecting && s.previous != null -> Unit
-                    s is LinkState.Failed && s.dropped -> Unit
-                    else -> ConnectionService.stop(app)
-                }
-            }
-        }
     }
 
-    fun connect(device: TvDevice) {
-        resumeAfterIdle = null
-        connect(device, reconnecting = false, previous = null)
-    }
+    fun connect(device: TvDevice) = connect(device, reconnecting = false, previous = null)
 
     /*
      * At most one connection to the TV at a time. An old TV (Mi TV 4A, Android 6) silently ignores
@@ -181,11 +167,11 @@ object TvLink {
         return gen
     }
 
-    private fun closeInBackground(old: TvSession) {
+    private fun closeInBackground(old: TvSession, restoreKeyboard: Boolean = true) {
         val before = closing
         closing = scope.launch {
             before?.join()
-            old.close()
+            old.close(restoreKeyboard)
         }
     }
 
@@ -227,7 +213,6 @@ object TvLink {
 
     fun disconnect() {
         Diag.i(TAG, "disconnect by user")
-        resumeAfterIdle = null
         disconnectNow()
     }
 
@@ -258,7 +243,6 @@ object TvLink {
 
     fun cancelConnect() {
         Diag.i(TAG, "connect cancelled by user")
-        resumeAfterIdle = null
         invalidate()
         _state.value = LinkState.Idle
     }
@@ -316,18 +300,16 @@ object TvLink {
         } else {
             InstallState(apk, InstallState.Phase.Failed, message = explainInstallError(error))
         }
+        if (pauseAfterInstall && !foreground) {
+            pauseAfterInstall = false
+            session?.let(::pause)
+        }
     }
 
     @Volatile private var foreground = false
-    private var idleJob: Job? = null
+    @Volatile private var pauseAfterInstall = false
 
-    /** TV to reconnect to when the app returns, after an idle disconnect in the background. */
-    @Volatile private var resumeAfterIdle: TvDevice? = null
-
-    /**
-     * A dropped connection (often the system freezing the app in the background) is reconnected
-     * once: right away if TVLink is on screen, otherwise when it comes back to the foreground.
-     */
+    /** A connection lost while TVLink is on screen is reconnected right away. */
     private fun onLost(session: TvSession, reason: String) {
         if (this.session !== session) return
         Diag.w(TAG, "connection to ${session.device.address} lost (${if (foreground) "foreground" else "background"})")
@@ -338,34 +320,37 @@ object TvLink {
     fun onForeground() {
         Diag.i(TAG, "app to foreground, state ${_state.value.javaClass.simpleName}")
         foreground = true
-        idleJob?.cancel()
-        resumeAfterIdle?.let { device ->
-            resumeAfterIdle = null
-            if (_state.value == LinkState.Idle) {
-                connect(device, reconnecting = true, previous = null)
-                return
-            }
-        }
-        // The system may have frozen the app in the background; find out now whether the
-        // connection survived instead of waiting for the next heartbeat.
+        pauseAfterInstall = false
         session?.checkAlive()
-        reconnectDropped()
+        reconnectDropped() // also resumes a connection paused in the background
     }
 
+    /**
+     * Disconnect cleanly as soon as TVLink leaves the screen. In the background the system soon
+     * freezes the app or cuts its network without the TV being told; an old TV (Mi TV 4A) then keeps
+     * that half-open connection and ignores every new one until its ADB is restarted. Closing while
+     * the network still works avoids that; returning reconnects in a fraction of a second.
+     */
     fun onBackground() {
         Diag.i(TAG, "app to background")
         foreground = false
-        // The foreground service keeps the connection alive in the background; don't hold it (and
-        // the TV's keyboard) forever. Disconnect cleanly after a while, and pick up again on return.
-        idleJob?.cancel()
-        idleJob = scope.launch {
-            delay(IDLE_DISCONNECT_MS)
-            val s = session ?: return@launch
-            if (foreground) return@launch
-            Diag.i(TAG, "idle in background for ${IDLE_DISCONNECT_MS / 60_000} min, disconnecting")
-            resumeAfterIdle = s.device
-            disconnectNow()
+        val s = session ?: return
+        val phase = _install.value?.phase
+        if (phase == InstallState.Phase.Uploading || phase == InstallState.Phase.Installing) {
+            Diag.i(TAG, "install running; pausing the connection once it finishes")
+            pauseAfterInstall = true
+            return
         }
+        pause(s)
+    }
+
+    private fun pause(s: TvSession) {
+        if (session !== s) return
+        Diag.i(TAG, "pausing connection to ${s.device.address} while in background")
+        invalidate()
+        _state.value = LinkState.Failed(s.device, "已暂停", dropped = true, previous = s)
+        // Keep the TV on TVLink's keyboard for a quick return; it switches itself back after 15 s.
+        closeInBackground(s, restoreKeyboard = false)
     }
 
     private fun reconnectDropped() {
@@ -403,7 +388,7 @@ object TvLink {
             chain.any { it is AdbAuthException } -> "电视拒绝了连接"
             isConnectionRefused(e) -> REFUSED_MESSAGE
             chain.any { it is SocketTimeoutException } && chain.any { it.message?.contains("handshake") == true } ->
-                if (askedApproval) "未在电视上点「允许」" else "电视无响应，可重启电视后再试"
+                if (askedApproval) "未在电视上点「允许」" else "电视无响应：可能还残留着上次的连接。可在电视设置里关闭再打开「ADB 调试」，或重启电视"
             // On Android, "no route to host" also surfaces as ConnectException, so this must come after the refused check.
             chain.any { it is ConnectException || it is NoRouteToHostException || it is UnknownHostException || it is SocketTimeoutException } ->
                 OFFLINE_MESSAGE
@@ -413,8 +398,8 @@ object TvLink {
 
     private const val TAG = "TvLink"
     private const val HANDSHAKE_MS = 5_000
-    private const val CONNECT_ATTEMPTS = 2
-    private const val IDLE_DISCONNECT_MS = 10 * 60_000L
+    // Enough tries to outlast the ~5 s it takes an old TV to drop a dead connection (injector tick).
+    private const val CONNECT_ATTEMPTS = 3
     private const val RECONNECT_HANDSHAKE_MS = 3_000
     private const val RECONNECT_ATTEMPTS = 4
     private const val RECONNECT_BACKOFF_MS = 500L
