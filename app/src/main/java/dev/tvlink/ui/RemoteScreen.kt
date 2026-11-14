@@ -3,10 +3,7 @@ package dev.tvlink.ui
 import android.view.KeyEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
@@ -176,32 +173,23 @@ fun RemoteScreen(
                 RoundKey(KeyEvent.KEYCODE_BACK, icon = Icons.AutoMirrored.Filled.ArrowBack, label = "返回", hold = Hold.LongPress)
             }
 
-            // Volume and media keys, folded away until asked for.
+            // Volume and media keys, folded away until asked for; once shown they stay.
             var moreKeys by rememberSaveable { mutableStateOf(false) }
-            // One child of the spaced column, so the folded rows leave no gap behind.
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                AnimatedVisibility(moreKeys, enter = expandVertically(), exit = shrinkVertically()) {
-                    // Same round keys and columns as 菜单 / 主页 / 返回 above.
-                    Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                        KeyRow {
-                            RoundKey(KeyEvent.KEYCODE_VOLUME_DOWN, icon = RemoteIcons.VolumeDown, label = "音量 −", hold = Hold.Repeat)
-                            RoundKey(KeyEvent.KEYCODE_VOLUME_MUTE, icon = RemoteIcons.VolumeOff, label = "静音")
-                            RoundKey(KeyEvent.KEYCODE_VOLUME_UP, icon = RemoteIcons.VolumeUp, label = "音量 +", hold = Hold.Repeat)
-                        }
-                        KeyRow {
-                            RoundKey(KeyEvent.KEYCODE_MEDIA_REWIND, icon = RemoteIcons.FastRewind, label = "快退", hold = Hold.Repeat)
-                            RoundKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, icon = RemoteIcons.PlayPause, label = "播放/暂停")
-                            RoundKey(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, icon = RemoteIcons.FastForward, label = "快进", hold = Hold.Repeat)
-                        }
-                    }
+            if (moreKeys) {
+                KeyRow {
+                    RoundKey(KeyEvent.KEYCODE_VOLUME_DOWN, icon = RemoteIcons.VolumeDown, label = "音量 −", hold = Hold.Repeat)
+                    RoundKey(KeyEvent.KEYCODE_VOLUME_MUTE, icon = RemoteIcons.VolumeOff, label = "静音")
+                    RoundKey(KeyEvent.KEYCODE_VOLUME_UP, icon = RemoteIcons.VolumeUp, label = "音量 +", hold = Hold.Repeat)
                 }
-                TextButton(onClick = { moreKeys = !moreKeys }) {
-                    Text(if (moreKeys) "收起" else "展开")
-                    Icon(
-                        if (moreKeys) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                        contentDescription = null,
-                        modifier = Modifier.padding(start = 4.dp).size(18.dp),
-                    )
+                KeyRow {
+                    RoundKey(KeyEvent.KEYCODE_MEDIA_REWIND, icon = RemoteIcons.FastRewind, label = "快退", hold = Hold.Repeat)
+                    RoundKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, icon = RemoteIcons.PlayPause, label = "播放/暂停")
+                    RoundKey(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, icon = RemoteIcons.FastForward, label = "快进", hold = Hold.Repeat)
+                }
+            } else {
+                TextButton(onClick = { moreKeys = true }) {
+                    Text("展开")
+                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.padding(start = 4.dp).size(18.dp))
                 }
             }
 
