@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Android 11+: switching back to the TV's own keyboard fails with "Unknown id" unless
+         the other input methods are visible to this package. -->
+    <queries>
+        <intent>
+            <action android:name="android.view.InputMethod" />
+        </intent>
+    </queries>
+
+    <application android:label="TVLink 远程输入" android:allowBackup="false">
+
+        <service
+            android:name=".RemoteInputService"
+            android:exported="true"
+            android:label="TVLink 远程输入"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data android:name="android.view.im" android:resource="@xml/method" />
+        </service>
+
+    </application>
+</manifest>

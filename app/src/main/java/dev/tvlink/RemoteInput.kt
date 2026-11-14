@@ -1,0 +1,156 @@
+package dev.tvlink
+
+import android.util.Base64
+import android.util.Log
+import dadb.AdbStream
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+
+/** A text field focused on the TV. */
+data class TvTextField(val id: Long, val inputType: Int, val imeOptions: Int, val text: String)
+
+/**
+ * Phone side of "TVLink 远程输入" (the :ime module). While connected, the TV's keyboard is switched
+ * to it; it reports focused text fields and writes what the phone types. See RemoteInputService.java
+ * for the line protocol.
+ */
+class RemoteInput(
+    private val session: TvSession,
+    /** The TV's own keyboard from an earlier session, in case TVLink's is still active (crash, reboot). */
+    private val rememberedPrevious: String?,
+    private val onPrevious: (String) -> Unit,
+) {
+    private val _field = MutableStateFlow<TvTextField?>(null)
+
+    /** The focused text field on the TV, or null. */
+    val field: StateFlow<TvTextField?> = _field
+
+    private val _ready = MutableStateFlow(false)
+    val ready: StateFlow<Boolean> = _ready
+
+    private val writer = Executors.newSingleThreadExecutor { Thread(it, "tv-ime-writer") }
+    private val pendingText = AtomicReference<String?>(null)
+    private val closed = AtomicBoolean(false)
+    @Volatile private var stream: AdbStream? = null
+    @Volatile private var previousIme: String? = null
+    private var focusCount = 0L
+
+    /**
+     * Installs/updates the IME on the TV and makes it the TV's keyboard (blocking), then keeps a
+     * connection to it in the background. The system may only start the IME once something on the
+     * TV takes focus, and may restart it later, so connecting is retried for the whole session.
+     */
+    fun start(imeApk: File) {
+        val installed = session.exec("dumpsys package $PACKAGE | grep versionCode").let {
+            Regex("versionCode=(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull()
+        }
+        if (installed == null || installed < VERSION) {
+            session.install(imeApk) { _, _ -> }?.let { error("安装失败：$it") }
+        }
+        val current = session.exec("settings get secure default_input_method").trim()
+        previousIme = if (current.isNotEmpty() && current != "null" && current != IME_ID) current else rememberedPrevious
+        previousIme?.let(onPrevious)
+        val result = session.exec("ime enable $IME_ID; ime set $IME_ID")
+        if ("selected" !in result && "now enabled" !in result && "already" !in result) {
+            Log.w(TAG, "ime set: $result")
+        }
+        thread(name = "tv-ime-connector", isDaemon = true) { connectLoop() }
+    }
+
+    private fun connectLoop() {
+        while (!closed.get()) {
+            val s = try {
+                session.open("localabstract:$SOCKET")
+            } catch (e: Exception) {
+                Thread.sleep(RETRY_MS)
+                continue
+            }
+            if (closed.get()) {
+                runCatching { s.close() }
+                return
+            }
+            stream = s
+            previousIme?.let { send("PREV $it") }
+            _ready.value = true
+            readLoop(s)
+            if (!closed.get()) Thread.sleep(RETRY_MS)
+        }
+    }
+
+    private fun readLoop(s: AdbStream) {
+        try {
+            while (true) {
+                val line = s.source.readUtf8Line() ?: break
+                val parts = line.split(' ')
+                when (parts[0]) {
+                    "FOCUS" -> _field.value = TvTextField(
+                        id = ++focusCount,
+                        inputType = parts.getOrNull(1)?.toIntOrNull() ?: 0,
+                        imeOptions = parts.getOrNull(2)?.toIntOrNull() ?: 0,
+                        text = parts.getOrNull(3)?.let { decode(it) }.orEmpty(),
+                    )
+                    "BLUR" -> _field.value = null
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "ime stream ended", e)
+        }
+        if (stream === s) {
+            stream = null
+            _ready.value = false
+            _field.value = null
+        }
+    }
+
+    /** Replaces the focused field's text. Rapid calls are coalesced; only the latest text is sent. */
+    fun setText(text: String) {
+        if (pendingText.getAndSet(text) != null) return // a send is already queued; it will pick this up
+        writer.execute {
+            val latest = pendingText.getAndSet(null) ?: return@execute
+            send("SET " + Base64.encodeToString(latest.toByteArray(), Base64.NO_WRAP))
+        }
+    }
+
+    /** Runs the field's action (search / go / done), or presses Enter. */
+    fun enter() = writer.execute { send("ENTER") }
+
+    @Synchronized
+    private fun send(line: String) {
+        val s = stream ?: return
+        try {
+            s.sink.writeUtf8(line).writeUtf8("\n").flush()
+        } catch (e: Exception) {
+            Log.w(TAG, "ime send failed", e)
+        }
+    }
+
+    /** Gives the TV its own keyboard back. Call before the adb connection closes. */
+    fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        writer.shutdown()
+        runCatching { writer.awaitTermination(500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        send("BYE")
+        previousIme?.let { runCatching { session.exec("ime set $it") } }
+        runCatching { stream?.close() }
+        stream = null
+        _ready.value = false
+        _field.value = null
+    }
+
+    private fun decode(b64: String) = String(Base64.decode(b64, Base64.NO_WRAP))
+
+    companion object {
+        private const val TAG = "RemoteInput"
+        const val PACKAGE = "dev.tvlink.ime"
+        const val IME_ID = "dev.tvlink.ime/.RemoteInputService"
+        /** Must match versionCode in ime/build.gradle.kts; a higher one makes TVLink update the TV. */
+        const val VERSION = 2
+        private const val SOCKET = "tvlink_ime"
+        private const val RETRY_MS = 1_000L
+    }
+}

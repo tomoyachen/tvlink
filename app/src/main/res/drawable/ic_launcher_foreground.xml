@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A TV with a play mark. Kept inside the 66dp safe zone of the 108dp adaptive canvas. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- screen frame -->
+    <path
+        android:pathData="M36,35h36a5,5 0,0 1,5 5v22a5,5 0,0 1,-5 5h-36a5,5 0,0 1,-5 -5v-22a5,5 0,0 1,5 -5z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="4" />
+    <!-- play mark -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M50,45.5 L60.5,51.5 L50,57.5z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3" />
+    <!-- stand -->
+    <path
+        android:pathData="M45,74h18"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="4" />
+</vector>

@@ -1,0 +1,274 @@
+package dev.tvlink.ime;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.inputmethodservice.InputMethodService;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.text.InputType;
+import android.util.Base64;
+import android.util.Log;
+import android.view.KeyEvent;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.Charset;
+
+/**
+ * "TVLink 远程输入": the TV's keyboard while the phone is connected. It has no keyboard of its own;
+ * it tells the phone when a text field gains focus and writes what the phone types into that field.
+ *
+ * The phone connects over adb to localabstract:tvlink_ime. Line protocol, UTF-8, text in base64:
+ *   phone -> TV:  PREV <ime id>   the TV's own keyboard, restored when the phone goes away
+ *                 SET <b64>       replace the focused field's text
+ *                 ENTER           the field's action (search / go / done) or Enter
+ *                 BYE             switch back to the TV's own keyboard now
+ *   TV -> phone:  FOCUS <inputType> <imeOptions> <b64 current text>
+ *                 BLUR
+ *
+ * If the phone disconnects without BYE (Wi-Fi drop, app killed), the TV's own keyboard comes back
+ * after RESTORE_DELAY_MS so the TV is never left without a working keyboard.
+ */
+public final class RemoteInputService extends InputMethodService {
+    private static final String TAG = "TVLinkIme";
+    private static final String SOCKET_NAME = "tvlink_ime";
+    private static final long RESTORE_DELAY_MS = 15_000;
+    private static final int UID_ROOT = 0;
+    private static final int UID_SHELL = 2000;
+    private static final Charset UTF8 = Charset.forName("UTF-8");
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable restoreIfAlone = new Runnable() {
+        @Override
+        public void run() {
+            if (out == null) switchToPrevious();
+        }
+    };
+
+    private LocalServerSocket server;
+    private volatile OutputStream out;
+    private EditorInfo editor;
+    private SharedPreferences prefs;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        prefs = getSharedPreferences("ime", Context.MODE_PRIVATE);
+        Thread acceptor = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                acceptLoop();
+            }
+        }, "tvlink-ime-server");
+        acceptor.setDaemon(true);
+        acceptor.start();
+        // Active without a phone (e.g. the TV rebooted): hand the keyboard back.
+        main.postDelayed(restoreIfAlone, RESTORE_DELAY_MS);
+    }
+
+    @Override
+    public void onDestroy() {
+        main.removeCallbacksAndMessages(null);
+        try {
+            if (server != null) server.close();
+        } catch (IOException ignored) {
+        }
+        super.onDestroy();
+    }
+
+    // ---- focus tracking -------------------------------------------------------------------
+
+    @Override
+    public void onStartInput(EditorInfo attribute, boolean restarting) {
+        super.onStartInput(attribute, restarting);
+        boolean isText = attribute != null && (attribute.inputType & InputType.TYPE_MASK_CLASS) != InputType.TYPE_NULL;
+        editor = isText ? attribute : null;
+        if (isText) {
+            send("FOCUS " + attribute.inputType + " " + attribute.imeOptions + " " + b64(currentText()));
+        }
+    }
+
+    @Override
+    public void onFinishInput() {
+        if (editor != null) send("BLUR");
+        editor = null;
+        super.onFinishInput();
+    }
+
+    @Override
+    public boolean onEvaluateInputViewShown() {
+        return false;
+    }
+
+    @Override
+    public boolean onEvaluateFullscreenMode() {
+        return false;
+    }
+
+    // ---- commands from the phone (main thread) -------------------------------------------
+
+    private void handle(String line) {
+        int space = line.indexOf(' ');
+        String command = space < 0 ? line : line.substring(0, space);
+        String arg = space < 0 ? "" : line.substring(space + 1);
+        if ("PREV".equals(command)) {
+            prefs.edit().putString("previous", arg).apply();
+        } else if ("SET".equals(command)) {
+            replaceText(new String(Base64.decode(arg, Base64.NO_WRAP), UTF8));
+        } else if ("ENTER".equals(command)) {
+            enter();
+        } else if ("BYE".equals(command)) {
+            switchToPrevious();
+        }
+    }
+
+    private CharSequence currentText() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return "";
+        CharSequence before = ic.getTextBeforeCursor(4096, 0);
+        CharSequence after = ic.getTextAfterCursor(4096, 0);
+        return (before == null ? "" : before.toString()) + (after == null ? "" : after.toString());
+    }
+
+    private void replaceText(String text) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || editor == null) return;
+        ic.beginBatchEdit();
+        CharSequence before = ic.getTextBeforeCursor(4096, 0);
+        CharSequence after = ic.getTextAfterCursor(4096, 0);
+        ic.deleteSurroundingText(before == null ? 0 : before.length(), after == null ? 0 : after.length());
+        ic.commitText(text, 1);
+        ic.endBatchEdit();
+    }
+
+    private void enter() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        int action = editor == null ? EditorInfo.IME_ACTION_NONE : editor.imeOptions & EditorInfo.IME_MASK_ACTION;
+        boolean hasAction = action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED
+                && (editor.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0;
+        if (hasAction) {
+            ic.performEditorAction(action);
+        } else {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+        }
+    }
+
+    /** Gives the TV its own keyboard back: the one the phone reported, else the last one used. */
+    private void switchToPrevious() {
+        String previous = prefs.getString("previous", null);
+        IBinder token = getWindow().getWindow().getAttributes().token;
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (previous != null && !previous.isEmpty()) {
+            try {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    switchInputMethod(previous);
+                } else {
+                    //noinspection deprecation
+                    imm.setInputMethod(token, previous);
+                }
+                return;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "could not switch back to " + previous, e);
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                switchToPreviousInputMethod();
+            } else {
+                //noinspection deprecation
+                imm.switchToLastInputMethod(token);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "could not switch to the last input method", e);
+        }
+    }
+
+    // ---- socket ---------------------------------------------------------------------------
+
+    private void acceptLoop() {
+        try {
+            server = new LocalServerSocket(SOCKET_NAME);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot listen on " + SOCKET_NAME, e);
+            return;
+        }
+        while (true) {
+            LocalSocket socket;
+            try {
+                socket = server.accept();
+            } catch (IOException e) {
+                return; // server closed in onDestroy
+            }
+            serve(socket);
+        }
+    }
+
+    private void serve(LocalSocket socket) {
+        try {
+            int uid = socket.getPeerCredentials().getUid();
+            if (uid != UID_SHELL && uid != UID_ROOT) {
+                Log.w(TAG, "rejected connection from uid " + uid);
+                socket.close();
+                return;
+            }
+            out = socket.getOutputStream();
+            main.removeCallbacks(restoreIfAlone);
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    // A field may already be focused when the phone (re)connects.
+                    if (editor != null) {
+                        send("FOCUS " + editor.inputType + " " + editor.imeOptions + " " + b64(currentText()));
+                    }
+                }
+            });
+            BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), UTF8));
+            String line;
+            while ((line = in.readLine()) != null) {
+                final String command = line;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        handle(command);
+                    }
+                });
+            }
+        } catch (IOException e) {
+            Log.d(TAG, "phone disconnected", e);
+        } finally {
+            out = null;
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+            main.postDelayed(restoreIfAlone, RESTORE_DELAY_MS);
+        }
+    }
+
+    private void send(String line) {
+        OutputStream stream = out;
+        if (stream == null) return;
+        try {
+            synchronized (this) {
+                stream.write((line + "\n").getBytes(UTF8));
+                stream.flush();
+            }
+        } catch (IOException e) {
+            Log.d(TAG, "send failed", e);
+        }
+    }
+
+    private static String b64(CharSequence text) {
+        return Base64.encodeToString(text.toString().getBytes(UTF8), Base64.NO_WRAP);
+    }
+}
