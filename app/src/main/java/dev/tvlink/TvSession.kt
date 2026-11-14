@@ -12,6 +12,7 @@ import okio.source
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -52,32 +53,6 @@ class TvSession(
     /** Fast once key presses go through the low-latency injector; `input keyevent` is used otherwise. */
     val keyMode: StateFlow<KeyMode> = _keyMode
 
-    private val _aerial = MutableStateFlow<AerialState>(AerialState.Unknown)
-
-    /**
-     * The Aerial launcher and its "开机自动打开 ADB" option on this TV. Looked up right after
-     * connecting (`am broadcast` takes a second or two on an old TV) and again when the menu opens.
-     */
-    val aerial: StateFlow<AerialState> = _aerial
-
-    /** A reconnect to the same TV starts from what the previous connection knew. */
-    fun inheritAerial(from: TvSession) {
-        if (_aerial.value == AerialState.Unknown) _aerial.compareAndSet(AerialState.Unknown, from.aerial.value)
-    }
-
-    /** Reads Aerial's state again; a failed read keeps what is known. */
-    fun refreshAerial() {
-        runCatching { AerialAdb.read(this) }
-            .onSuccess { keep -> _aerial.value = if (keep == null) AerialState.Absent else AerialState.Present(keep) }
-            .onFailure { Diag.w(TAG, "reading Aerial failed", it) }
-    }
-
-    /** On failure, reads the state again: Aerial may have been uninstalled since it was last seen. */
-    fun setKeepAdb(keep: Boolean): Result<Boolean> =
-        runCatching { AerialAdb.set(this, keep) }.getOrElse { Result.failure(it) }
-            .onSuccess { _aerial.value = AerialState.Present(it) }
-            .onFailure { refreshAerial() }
-
     private val _keyboardError = MutableStateFlow<String?>(null)
 
     /** Why "TVLink 远程输入" could not be installed or activated on the TV, or null. */
@@ -97,7 +72,6 @@ class TvSession(
             }
         }
         writer.scheduleWithFixedDelay(::heartbeat, HEARTBEAT_S, HEARTBEAT_S, TimeUnit.SECONDS)
-        thread(name = "tv-aerial", isDaemon = true) { refreshAerial() }
     }
 
     private fun startInjector(dex: File) {
@@ -220,7 +194,6 @@ class TvSession(
         if (result is SyncResult.Failure) error("push $remotePath: ${result.reason}")
     }
 
-    /** Blocking: installs and activates the TV-side IME. */
     private val keyboardStarting = AtomicBoolean(false)
 
     /**
@@ -254,10 +227,6 @@ class TvSession(
         }
     }
 
-    /**
-     * Blocking; call off the main thread. [restoreKeyboard] gives the TV its own keyboard back first,
-     * which needs a working connection (on a dropped connection the TV restores it by itself).
-     */
     /** Puts the TV's keyboard back, asks adbd to reboot, then closes. */
     fun reboot() {
         runCatching { _remoteInput.value?.close(restoreKeyboard = true) }
@@ -272,6 +241,10 @@ class TvSession(
         close(restoreKeyboard = false)
     }
 
+    /**
+     * Blocking; call off the main thread. [restoreKeyboard] gives the TV its own keyboard back first,
+     * which needs a working connection (on a dropped connection the TV restores it by itself).
+     */
     fun close(restoreKeyboard: Boolean = true) {
         if (!closed.compareAndSet(false, true)) return
         // Always stop the IME connector: left running it keeps opening adb connections to the TV,
@@ -337,8 +310,11 @@ class TvSession(
                 }
                 // Also keeps data flowing so idle reads never hit the socket timeout.
                 writeLine(stream, "p")
-            } else {
-                exec("echo")
+            } else if (!ping(COMPAT_HEARTBEAT_TIMEOUT_MS)) {
+                // Bounded: a plain exec on a half-open connection would hold the writer (and every
+                // key press queued behind it) for the whole socket timeout.
+                Diag.w(TAG, "heartbeat: no answer")
+                lost(LOST_MESSAGE)
             }
         } catch (e: Exception) {
             Diag.w(TAG, "heartbeat failed", e)
@@ -348,13 +324,17 @@ class TvSession(
 
     private fun submit(block: () -> Unit) {
         if (closed.get()) return
-        writer.execute {
-            try {
-                block()
-            } catch (e: Exception) {
-                Diag.w(TAG, "command failed", e)
-                lost(LOST_MESSAGE)
+        try {
+            writer.execute {
+                try {
+                    block()
+                } catch (e: Exception) {
+                    Diag.w(TAG, "command failed", e)
+                    lost(LOST_MESSAGE)
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            // Closed between the check above and here.
         }
     }
 
@@ -378,5 +358,6 @@ class TvSession(
         const val INJECTOR_START_S = 30L
         const val HEARTBEAT_S = 15L
         const val REBOOT_WAIT_MS = 5_000L
+        const val COMPAT_HEARTBEAT_TIMEOUT_MS = 5_000L
     }
 }

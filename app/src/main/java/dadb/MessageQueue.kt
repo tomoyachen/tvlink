@@ -32,6 +32,11 @@ internal abstract class MessageQueue<V> {
     private val queues = ConcurrentHashMap<Int, ConcurrentHashMap<Int, Queue<V>>>()
     private val openStreams = ConcurrentHashMap<Int, Boolean>().keySet(true)
 
+    // TVLink patch: streams past their opening OKAY. adbd answers every WRTE with an OKAY; nothing
+    // reads those after open (streams do not wait for them), so upstream queued them for the life of
+    // the stream: unbounded growth on long-lived streams (touch control, key injector, IME).
+    private val established = ConcurrentHashMap<Int, Boolean>().keySet(true)
+
     // Terminal close marker, guarded by queueLock and set once by signalClosed(). A transient read
     // failure does NOT set this — those stay per-call and retryable. Set only on close (when the
     // socket also closes), so it stays in step with DadbImpl rebuilding the connection on the next op.
@@ -73,8 +78,14 @@ internal abstract class MessageQueue<V> {
         queues.putIfAbsent(localId, ConcurrentHashMap())
     }
 
+    /** The stream got its opening OKAY: later write acknowledgements for it are dropped. */
+    fun markEstablished(localId: Int) {
+        established.add(localId)
+    }
+
     fun stopListening(localId: Int) {
         openStreams.remove(localId)
+        established.remove(localId)
         queues.remove(localId)
     }
 
@@ -91,6 +102,9 @@ internal abstract class MessageQueue<V> {
     protected abstract fun getCommand(message: V): Int
 
     protected abstract fun isCloseCommand(message: V): Boolean
+
+    /** A write acknowledgement (adb OKAY), dropped once the stream is established. */
+    protected abstract fun isWriteAck(message: V): Boolean
 
     private fun poll(localId: Int, command: Int): V? {
         val streamQueues = queues[localId] ?: throw AdbStreamClosed(localId)
@@ -111,6 +125,7 @@ internal abstract class MessageQueue<V> {
         }
 
         val streamQueues = queues[localId] ?: return
+        if (isWriteAck(message) && established.contains(localId)) return
 
         val command = getCommand(message)
         val commandQueue = streamQueues.computeIfAbsent(command) { ConcurrentLinkedQueue() }

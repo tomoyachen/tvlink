@@ -40,7 +40,7 @@ import java.util.List;
  *                 SET <b64>       replace the focused field's text
  *                 ENTER           the field's action (search / go / done) or Enter
  *                 BYE             switch back to the TV's own keyboard now
- *                 APPS            list installed apps (see sendApps)
+ *                 APPS <id>       list installed apps (see sendApps)
  *   TV -> phone:  FOCUS <inputType> <imeOptions> <b64 current text>
  *                 BLUR
  *
@@ -140,8 +140,26 @@ public final class RemoteInputService extends InputMethodService {
         super.onStartInput(attribute, restarting);
         boolean isText = attribute != null && (attribute.inputType & InputType.TYPE_MASK_CLASS) != InputType.TYPE_NULL;
         editor = isText ? attribute : null;
-        if (isText) {
-            send("FOCUS " + attribute.inputType + " " + attribute.imeOptions + " " + b64(currentText()));
+        if (isText) sendFocus(attribute);
+    }
+
+    /** FOCUS for [field]; a password field's existing text is not sent off the TV. */
+    private void sendFocus(EditorInfo field) {
+        CharSequence text = isPassword(field.inputType) ? "" : currentText();
+        send("FOCUS " + field.inputType + " " + field.imeOptions + " " + b64(text));
+    }
+
+    private static boolean isPassword(int inputType) {
+        int variation = inputType & InputType.TYPE_MASK_VARIATION;
+        switch (inputType & InputType.TYPE_MASK_CLASS) {
+            case InputType.TYPE_CLASS_TEXT:
+                return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                        || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            case InputType.TYPE_CLASS_NUMBER:
+                return variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+            default:
+                return false;
         }
     }
 
@@ -177,10 +195,11 @@ public final class RemoteInputService extends InputMethodService {
         } else if ("BYE".equals(command)) {
             switchToPrevious();
         } else if ("APPS".equals(command)) {
+            final String id = arg;
             Thread lister = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    sendApps();
+                    sendApps(id);
                 }
             }, "tvlink-ime-apps");
             lister.setDaemon(true);
@@ -188,11 +207,6 @@ public final class RemoteInputService extends InputMethodService {
         }
     }
 
-    /**
-     * Lists installed apps with their real labels for the phone's app manager (adb alone cannot read
-     * labels on old Android). One line per app: APP <package> <system 0|1> <enabled 0|1> <b64 label>,
-     * then HOME <package> for the default launcher (if any), then APPS_END.
-     */
     /** The launcher the Home key opens, or null if none is set as default (the system would ask). */
     private static String defaultHome(PackageManager pm) {
         try {
@@ -206,7 +220,24 @@ public final class RemoteInputService extends InputMethodService {
         }
     }
 
-    private void sendApps() {
+    private final Object appsLock = new Object();
+
+    /**
+     * Lists installed apps with their real labels for the phone's app manager (adb alone cannot read
+     * labels on old Android): APPS_BEGIN <id>, then one line per app
+     * APP <package> <system 0|1> <enabled 0|1> <b64 label>, then HOME <package> for the default
+     * launcher (if any), then APPS_END <id>. The id lets the phone ignore the late reply to a request
+     * it gave up on; replies never interleave.
+     */
+    private void sendApps(String id) {
+        synchronized (appsLock) {
+            send("APPS_BEGIN " + id);
+            listApps();
+            send("APPS_END " + id);
+        }
+    }
+
+    private void listApps() {
         PackageManager pm = getPackageManager();
         int matchDisabled = 0x200; // GET_DISABLED_COMPONENTS / MATCH_DISABLED_COMPONENTS
         List<ApplicationInfo> apps;
@@ -214,7 +245,6 @@ public final class RemoteInputService extends InputMethodService {
             apps = pm.getInstalledApplications(matchDisabled);
         } catch (RuntimeException e) {
             Log.w(TAG, "cannot list apps", e);
-            send("APPS_END");
             return;
         }
         for (ApplicationInfo app : apps) {
@@ -229,7 +259,6 @@ public final class RemoteInputService extends InputMethodService {
         }
         String home = defaultHome(pm);
         if (home != null) send("HOME " + home);
-        send("APPS_END");
     }
 
     private CharSequence currentText() {
@@ -344,9 +373,7 @@ public final class RemoteInputService extends InputMethodService {
                 @Override
                 public void run() {
                     // A field may already be focused when the phone (re)connects.
-                    if (editor != null) {
-                        send("FOCUS " + editor.inputType + " " + editor.imeOptions + " " + b64(currentText()));
-                    }
+                    if (editor != null) sendFocus(editor);
                 }
             });
             BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), UTF8));

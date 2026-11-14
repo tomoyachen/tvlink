@@ -1,5 +1,8 @@
 package dev.tvlink
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 
 /** An app installed on the TV. */
@@ -11,6 +14,7 @@ data class TvApp(val packageName: String, val label: String, val system: Boolean
  * is set (the TV would ask which launcher to use). [canDisable] is false when the TV refuses
  * `pm disable-user` to the shell (Xiaomi's Android 6 generation does), null when not known.
  * [tweaks] holds the ad switches this TV offers, each with its current state (true = on).
+ * [keepAdb] is Aerial's "开机自动打开 ADB" option, null when Aerial is not on the TV (see [AerialAdb]).
  */
 data class TvAppList(
     val apps: List<TvApp>,
@@ -18,6 +22,7 @@ data class TvAppList(
     val homeKnown: Boolean,
     val canDisable: Boolean? = null,
     val tweaks: Map<Tweak, Boolean> = emptyMap(),
+    val keepAdb: Boolean? = null,
 )
 
 /**
@@ -44,9 +49,11 @@ object TvApps {
     private const val PUSH_SERVICE = "com.xiaomi.mitv.tvpush.tvpushservice"
     private const val IME_WAIT_MS = 4_000L
 
-    suspend fun load(session: TvSession): TvAppList {
+    suspend fun load(session: TvSession): TvAppList = coroutineScope {
+        // Asking Aerial boots a VM on the TV (a second or two on an old one): run it alongside.
+        val keepAdb = async(Dispatchers.IO) { runCatching { AerialAdb.read(session) }.getOrNull() }
         val list = fromIme(session) ?: fromAdb(session)
-        return list.copy(canDisable = probeDisable(session), tweaks = readTweaks(session, list.apps))
+        list.copy(canDisable = probeDisable(session), tweaks = readTweaks(session, list.apps), keepAdb = keepAdb.await())
     }
 
     /**

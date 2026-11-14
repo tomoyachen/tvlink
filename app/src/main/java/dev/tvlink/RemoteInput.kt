@@ -8,6 +8,7 @@ import java.io.File
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -36,9 +37,15 @@ class RemoteInput(
 
     private val writer = Executors.newSingleThreadExecutor { Thread(it, "tv-ime-writer") }
 
-    /** Collects the answer to an "APPS" request (see [listApps]). */
-    @Volatile private var appsRequest: Pair<MutableList<TvApp>, CountDownLatch>? = null
-    @Volatile private var reportedHome: String? = null
+    /** The "APPS" request waiting for its answer (see [listApps]). */
+    private class AppsRequest(val id: String) {
+        val apps = Collections.synchronizedList(mutableListOf<TvApp>())
+        val done = CountDownLatch(1)
+        @Volatile var home: String? = null
+        @Volatile var receiving = false
+    }
+    @Volatile private var appsRequest: AppsRequest? = null
+    private var appsRequestCount = 0L
     private val pendingText = AtomicReference<String?>(null)
     private val closed = AtomicBoolean(false)
     @Volatile private var stream: AdbStream? = null
@@ -107,17 +114,20 @@ class RemoteInput(
                         text = parts.getOrNull(3)?.let { decode(it) }.orEmpty(),
                     )
                     "BLUR" -> _field.value = null
-                    "APP" -> appsRequest?.first?.let { list ->
+                    // Only lines between this request's APPS_BEGIN and APPS_END count: a late reply
+                    // to a request that timed out is skipped.
+                    "APPS_BEGIN" -> appsRequest?.let { it.receiving = it.id == parts.getOrNull(1) }
+                    "APP" -> appsRequest?.takeIf { it.receiving }?.let { request ->
                         val pkg = parts.getOrNull(1) ?: return@let
-                        list += TvApp(
+                        request.apps += TvApp(
                             packageName = pkg,
                             label = parts.getOrNull(4)?.let { decode(it) }?.takeIf { it.isNotBlank() } ?: pkg,
                             system = parts.getOrNull(2) == "1",
                             enabled = parts.getOrNull(3) != "0",
                         )
                     }
-                    "HOME" -> reportedHome = parts.getOrNull(1)
-                    "APPS_END" -> appsRequest?.second?.countDown()
+                    "HOME" -> appsRequest?.takeIf { it.receiving }?.home = parts.getOrNull(1)
+                    "APPS_END" -> appsRequest?.takeIf { it.receiving && it.id == parts.getOrNull(1) }?.done?.countDown()
                 }
             }
         } catch (e: Exception) {
@@ -133,8 +143,8 @@ class RemoteInput(
     /** Replaces the focused field's text. Rapid calls are coalesced; only the latest text is sent. */
     fun setText(text: String) {
         if (pendingText.getAndSet(text) != null) return // a send is already queued; it will pick this up
-        writer.execute {
-            val latest = pendingText.getAndSet(null) ?: return@execute
+        queue {
+            val latest = pendingText.getAndSet(null) ?: return@queue
             send("SET " + Base64.encodeToString(latest.toByteArray(), Base64.NO_WRAP))
         }
     }
@@ -145,23 +155,29 @@ class RemoteInput(
      */
     fun listApps(timeoutMs: Long = 10_000): TvAppList? {
         if (!_ready.value) return null
-        val list = Collections.synchronizedList(mutableListOf<TvApp>())
-        val done = CountDownLatch(1)
-        reportedHome = null
-        appsRequest = list to done
+        val request = synchronized(this) { AppsRequest((++appsRequestCount).toString()) }
+        appsRequest = request
         try {
-            writer.execute { send("APPS") }
-            if (!done.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) return null
-            return TvAppList(list.toList(), defaultHome = reportedHome, homeKnown = true)
+            queue { send("APPS ${request.id}") }
+            if (!request.done.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) return null
+            return TvAppList(request.apps.toList(), defaultHome = request.home, homeKnown = true)
         } catch (e: Exception) {
             return null
         } finally {
-            appsRequest = null
+            if (appsRequest === request) appsRequest = null
         }
     }
 
     /** Runs the field's action (search / go / done), or presses Enter. */
-    fun enter() = writer.execute { send("ENTER") }
+    fun enter() = queue { send("ENTER") }
+
+    /** Runs [block] on the writer; dropped once closed (the sheet may still send a last edit). */
+    private fun queue(block: () -> Unit) {
+        try {
+            writer.execute(block)
+        } catch (_: RejectedExecutionException) {
+        }
+    }
 
     @Synchronized
     private fun send(line: String) {
@@ -198,7 +214,7 @@ class RemoteInput(
         const val PACKAGE = "dev.tvlink.ime"
         const val IME_ID = "dev.tvlink.ime/.RemoteInputService"
         /** Must match versionCode in ime/build.gradle.kts; a higher one makes TVLink update the TV. */
-        const val VERSION = 5
+        const val VERSION = 6
         private const val SOCKET = "tvlink_ime"
         private const val RETRY_MS = 1_000L
     }

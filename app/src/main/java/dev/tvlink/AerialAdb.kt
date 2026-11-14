@@ -9,8 +9,9 @@ package dev.tvlink
  * config receiver, which only answers senders holding WRITE_SECURE_SETTINGS: the ADB shell, i.e. us.
  * The receiver replies with the current state ("keep_adb=true guard_off_in_standby=false").
  *
- * Aerial ends keep_adb by itself when the owner switches ADB off in the TV's settings while using
- * the TV, so the state is read again each time rather than remembered.
+ * Shown in "应用管理" and read each time that page loads (not on connecting: most people never use
+ * it). Aerial ends keep_adb by itself when the owner switches ADB off in the TV's settings while
+ * using the TV, so the state is read again each time rather than remembered.
  */
 object AerialAdb {
     private const val PACKAGE = "app.orchard.tv"
@@ -37,11 +38,4 @@ object AerialAdb {
 
     internal fun parse(broadcastOutput: String): Boolean? =
         Regex("""keep_adb=(true|false)""").find(broadcastOutput)?.groupValues?.get(1)?.toBooleanStrict()
-}
-
-/** Aerial on one TV: not looked for yet, not there, or there with its keep_adb option. */
-sealed interface AerialState {
-    data object Unknown : AerialState
-    data object Absent : AerialState
-    data class Present(val keepAdb: Boolean) : AerialState
 }

@@ -17,16 +17,22 @@ android {
         applicationId = "dev.tvlink"
         minSdk = 26
         targetSdk = 36
-        versionCode = 25
-        versionName = "0.5.0"
+        versionCode = 26
+        versionName = "0.5.1"
 
-        // Diagnostic log + "导出诊断日志" are only in builds made with -Pdiagnostics=true.
-        val diagnostics = project.findProperty("diagnostics") == "true"
-        buildConfigField("boolean", "DIAGNOSTICS", diagnostics.toString())
-        if (diagnostics) versionNameSuffix = "-diag"
+        buildConfigField("boolean", "DIAGNOSTICS", "false")
     }
 
     buildTypes {
+        // Diagnostic log, "导出诊断日志" and "读取电视信息" exist only in this build type
+        // (assembleDiag). A build type rather than a -P switch, so that one Gradle run can never
+        // carry diagnostics into a release build.
+        create("diag") {
+            initWith(getByName("debug"))
+            versionNameSuffix = "-diag"
+            buildConfigField("boolean", "DIAGNOSTICS", "true")
+            matchingFallbacks += listOf("debug")
+        }
         release {
             isMinifyEnabled = false
             // Signed with the debug key so the release APK is installable without extra setup.

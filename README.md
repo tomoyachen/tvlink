@@ -39,7 +39,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 默认构建不带诊断日志。需要排查问题时，打带「导出诊断日志」的诊断版（版本号带 `-diag`，可直接覆盖安装）：
 ```bash
-./gradlew assembleDebug -Pdiagnostics=true
+./gradlew assembleDiag
+adb install -r app/build/outputs/apk/diag/app-diag.apk
 ```
 需要 JDK 17、Android SDK（platforms;android-36、build-tools;35.0.0）。`local.properties` 里写 `sdk.dir`。
 

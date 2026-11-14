@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.tvlink.AerialAdb
 import dev.tvlink.AppLevel
 import dev.tvlink.Diag
 import dev.tvlink.TvApp
@@ -53,7 +54,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * "应用管理": the ad switches ([Tweak]) on top, then the TV's apps in two groups (preinstalled /
+ * "应用管理": Aerial's "开机自动打开 ADB" (when Aerial is on the TV) and the ad switches ([Tweak]) on top, then the TV's apps in two groups (preinstalled /
  * installed by the user), each with a switch that enables or disables it. Preinstalled apps are
  * offered only if catalogued as safe to turn off ("建议关闭" or optional); system-critical and
  * unknown ones are left out (only counted). On TVs that refuse disabling (Xiaomi's Android 6
@@ -108,6 +109,22 @@ fun AppsScreen(session: TvSession?, onBack: () -> Unit) {
                     Toast.makeText(context, "这台电视不允许关闭应用", Toast.LENGTH_LONG).show()
                 }
                 else -> Toast.makeText(context, "${if (enable) "开启" else "关闭"}失败：$error", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun toggleKeepAdb(keep: Boolean) {
+        val s = session ?: return
+        busy[KEEP_ADB] = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { AerialAdb.set(s, keep) }.getOrElse { Result.failure(it) } }
+            busy.remove(KEEP_ADB)
+            result.onSuccess { now -> apps = apps?.copy(keepAdb = now) }.onFailure { e ->
+                Diag.w("AerialAdb", "set failed", e)
+                // Aerial may have been uninstalled since the page loaded: read again.
+                val now = withContext(Dispatchers.IO) { runCatching { AerialAdb.read(s) }.getOrNull() }
+                apps = apps?.copy(keepAdb = now)
+                Toast.makeText(context, if (now == null) "电视上已没有 Aerial" else "设置失败：${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -168,26 +185,19 @@ fun AppsScreen(session: TvSession?, onBack: () -> Unit) {
         val (preinstalled, user) = list.apps.partition(TvApps::isPreinstalled)
         val switchable = list.canDisable != false
         LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+            val canSwitch = session != null && !loading
+            list.keepAdb?.let { keep ->
+                item(key = "header-adb") { Header("ADB") }
+                item(key = "keep-adb") {
+                    SwitchRow("开机自动打开 ADB", "由 Aerial 桌面在开机后打开", keep, busy[KEEP_ADB] == true, canSwitch) { toggleKeepAdb(it) }
+                }
+            }
             if (list.tweaks.isNotEmpty()) {
                 item(key = "header-tweaks") { Header("去广告") }
                 items(Tweak.entries.filter { it in list.tweaks }, key = { "tweak-" + it.name }) { tweak ->
-                    ListItem(
-                        headlineContent = { Text(tweak.title) },
-                        supportingContent = {
-                            Text(tweak.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        },
-                        trailingContent = {
-                            if (busy["tweak:" + tweak.name] == true) {
-                                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                            } else {
-                                Switch(
-                                    checked = list.tweaks.getValue(tweak),
-                                    onCheckedChange = { toggleTweak(tweak, it) },
-                                    enabled = session != null,
-                                )
-                            }
-                        },
-                    )
+                    SwitchRow(tweak.title, tweak.description, list.tweaks.getValue(tweak), busy["tweak:" + tweak.name] == true, canSwitch) {
+                        toggleTweak(tweak, it)
+                    }
                 }
             }
             item(key = "home") { DefaultHome(list) }
@@ -264,6 +274,25 @@ private fun androidx.compose.foundation.lazy.LazyListScope.section(
             )
         }
     }
+}
+
+private const val KEEP_ADB = "keep-adb"
+
+@Composable
+private fun SwitchRow(title: String, description: String, checked: Boolean, working: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    ListItem(
+        headlineContent = { Text(title) },
+        supportingContent = {
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        },
+        trailingContent = {
+            if (working) {
+                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+            } else {
+                Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
+            }
+        },
+    )
 }
 
 @Composable

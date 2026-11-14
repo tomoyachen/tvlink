@@ -176,9 +176,6 @@ object TvLink {
     }
 
     private fun onConnected(session: TvSession) {
-        (_state.value as? LinkState.Connecting)?.previous
-            ?.takeIf { it.device.address == session.device.address }
-            ?.let(session::inheritAerial)
         store.save(session.device.copy(name = session.info.model))
         _devices.value = store.all()
         _state.value = LinkState.Connected(session)
