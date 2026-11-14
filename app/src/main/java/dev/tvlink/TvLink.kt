@@ -19,6 +19,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.net.ConnectException
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicLong
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -100,30 +102,50 @@ object TvLink {
         connect(device, reconnecting = false, previous = null)
     }
 
+    /*
+     * At most one connection to the TV at a time. An old TV (Mi TV 4A, Android 6) silently ignores
+     * a new handshake while another connection from this phone is still open or closing (seen in
+     * user logs). So: every connect gets a generation number and results of superseded attempts are
+     * dropped (a late success is closed, a late failure is ignored); cancelling closes the socket
+     * of the attempt in flight; and a new connect first waits for the previous session to close.
+     */
+    private val generation = AtomicLong(0)
+    private val inFlight = AtomicReference<Dadb?>(null)
+    @Volatile private var closing: Job? = null
+
     private fun connect(device: TvDevice, reconnecting: Boolean, previous: TvSession?) {
-        session?.let { old -> scope.launch { old.close() } }
-        connectJob?.cancel()
+        val gen = invalidate()
+        session?.let(::closeInBackground)
         _state.value = LinkState.Connecting(device, reconnecting = reconnecting, previous = previous)
+        val previousClose = closing
         connectJob = scope.launch {
+            previousClose?.join()
             var askedApproval = false
             val onAwaitingApproval = {
                 // The TV is now showing its "allow USB debugging" dialog.
                 askedApproval = true
                 val now = _state.value
-                if (now is LinkState.Connecting && now.device == device) _state.value = now.copy(waitingForApproval = true)
+                if (gen == generation.get() && now is LinkState.Connecting && now.device == device) {
+                    _state.value = now.copy(waitingForApproval = true)
+                }
             }
-            // Right after a drop, the first handshake to an old TV (Mi TV 4A) never gets an answer,
-            // while a second connection made right after it goes through at once. So reconnects use
-            // short handshakes and retry quickly instead of waiting out one long timeout.
-            val attempts = if (reconnecting) RECONNECT_ATTEMPTS else 1
+            // A trusted phone gets its handshake answer in well under a second, so silence is cut
+            // short and retried rather than waited out (waiting for "allow" switches to a long timeout).
+            val attempts = if (reconnecting) RECONNECT_ATTEMPTS else CONNECT_ATTEMPTS
             val handshakeTimeout = if (reconnecting) RECONNECT_HANDSHAKE_MS else HANDSHAKE_MS
-            Diag.i(TAG, "${if (reconnecting) "reconnect" else "connect"} ${device.address}, up to $attempts attempt(s), handshake ${handshakeTimeout}ms")
+            Diag.i(TAG, "${if (reconnecting) "reconnect" else "connect"} #$gen ${device.address}, up to $attempts attempt(s), handshake ${handshakeTimeout}ms")
             var error: Exception? = null
             for (attempt in 1..attempts) {
                 if (attempt > 1) delay(RECONNECT_BACKOFF_MS * (attempt - 1))
+                if (gen != generation.get()) return@launch
                 val started = System.currentTimeMillis()
                 try {
                     val session = open(device, handshakeTimeout, onAwaitingApproval)
+                    if (gen != generation.get()) {
+                        Diag.i(TAG, "connect #$gen superseded after connecting; closing it")
+                        session.close(restoreKeyboard = false)
+                        return@launch
+                    }
                     Diag.i(TAG, "attempt $attempt connected in ${System.currentTimeMillis() - started}ms: ${session.info.model}, sdk ${session.info.sdk}")
                     onConnected(session)
                     return@launch
@@ -131,15 +153,39 @@ object TvLink {
                     Diag.i(TAG, "attempt $attempt cancelled")
                     throw e
                 } catch (e: Exception) {
+                    if (gen != generation.get()) {
+                        Diag.i(TAG, "connect #$gen superseded (${e.javaClass.simpleName})")
+                        return@launch
+                    }
                     Diag.w(TAG, "attempt $attempt failed after ${System.currentTimeMillis() - started}ms", e)
                     error = e
                     // Waiting on the person at the TV, or refused outright: retrying will not help.
                     if (askedApproval || generateSequence<Throwable>(e) { it.cause }.any { it is AdbAuthException }) break
                 }
             }
+            if (gen != generation.get()) return@launch
             val message = describe(error!!, askedApproval)
             Diag.w(TAG, "giving up on ${device.address}: $message")
             _state.value = LinkState.Failed(device, message)
+        }
+    }
+
+    /** Supersedes any connect in progress (closing its socket) and returns the new generation. */
+    private fun invalidate(): Long {
+        val gen = generation.incrementAndGet()
+        connectJob?.cancel()
+        inFlight.getAndSet(null)?.let { pending ->
+            Diag.i(TAG, "aborting connect in flight")
+            runCatching { pending.close() }
+        }
+        return gen
+    }
+
+    private fun closeInBackground(old: TvSession) {
+        val before = closing
+        closing = scope.launch {
+            before?.join()
+            old.close()
         }
     }
 
@@ -158,10 +204,10 @@ object TvLink {
             // Long enough to tap "allow" on the TV and for slow installs; the heartbeat keeps idle reads alive.
             socketTimeout = 120_000,
             keepAlive = true,
-            // A trusted phone gets an answer within a second or two; silence means adbd is stuck.
             handshakeTimeout = handshakeTimeout,
             onAwaitingApproval = onAwaitingApproval,
         )
+        inFlight.set(dadb)
         try {
             val props = dadb.open("shell:getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.sdk")
                 .use { it.source.readUtf8() }.lines().map { it.trim() }
@@ -174,6 +220,8 @@ object TvLink {
         } catch (e: Exception) {
             runCatching { dadb.close() }
             throw e
+        } finally {
+            inFlight.compareAndSet(dadb, null)
         }
     }
 
@@ -184,10 +232,10 @@ object TvLink {
     }
 
     private fun disconnectNow() {
-        connectJob?.cancel()
+        invalidate()
         val old = session
         _state.value = LinkState.Idle
-        if (old != null) scope.launch { old.close() }
+        if (old != null) closeInBackground(old)
     }
 
     private fun startRemoteInput(session: TvSession) {
@@ -211,7 +259,7 @@ object TvLink {
     fun cancelConnect() {
         Diag.i(TAG, "connect cancelled by user")
         resumeAfterIdle = null
-        connectJob?.cancel()
+        invalidate()
         _state.value = LinkState.Idle
     }
 
@@ -364,7 +412,8 @@ object TvLink {
     }
 
     private const val TAG = "TvLink"
-    private const val HANDSHAKE_MS = 15_000
+    private const val HANDSHAKE_MS = 5_000
+    private const val CONNECT_ATTEMPTS = 2
     private const val IDLE_DISCONNECT_MS = 10 * 60_000L
     private const val RECONNECT_HANDSHAKE_MS = 3_000
     private const val RECONNECT_ATTEMPTS = 4

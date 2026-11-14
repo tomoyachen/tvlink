@@ -67,6 +67,12 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
     @Volatile
     private var closed = false
 
+    // TVLink patch: the socket of a connection still being set up, so close() can abort it.
+    // Upstream close() only closes an established connection; a handshake in progress kept going
+    // (and on old adbd kept the device busy) until its own timeout.
+    @Volatile
+    private var pendingSocket: Socket? = null
+
     override fun open(destination: String) = connection().open(destination)
 
     override fun supportsFeature(feature: String): Boolean {
@@ -76,6 +82,7 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
     override fun close() {
         if (!closed) AdbTrace.log("close $host:$port")
         closed = true
+        pendingSocket?.let { runCatching { it.close() } }
         connection?.first?.close()
     }
     override fun toString() = "$host:$port"
@@ -91,6 +98,11 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
         var connection = connection
         if (connection == null || connection.second.isClosed) {
             connection = newConnection()
+            if (closed) {
+                // close() ran while this connection was being set up.
+                connection.first.close()
+                throw AdbConnectionClosedException("Dadb is closed")
+            }
             this.connection = connection
         }
         return connection.first
@@ -99,6 +111,16 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
     private fun newConnection(): Pair<AdbConnection, Socket> {
         val socketAddress = InetSocketAddress(host, port)
         val socket = Socket()
+        pendingSocket = socket
+        try {
+            if (closed) throw AdbConnectionClosedException("Dadb is closed") // close() raced the line above
+            return setUp(socket, socketAddress)
+        } finally {
+            pendingSocket = null
+        }
+    }
+
+    private fun setUp(socket: Socket, socketAddress: InetSocketAddress): Pair<AdbConnection, Socket> {
         socket.soTimeout = if (handshakeTimeout > 0) handshakeTimeout else socketTimeout
         val start = System.nanoTime()
         AdbTrace.log("tcp connect $host:$port (handshake timeout ${socket.soTimeout}ms)")
