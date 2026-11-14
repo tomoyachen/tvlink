@@ -7,6 +7,16 @@ import android.os.Looper
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.clickable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,8 +39,6 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -191,9 +199,23 @@ private fun NavKeys() {
 
 @Composable
 private fun ToolButton(icon: ImageVector, description: String, onClick: () -> Unit) {
-    IconButton(
-        onClick = onClick,
-        colors = IconButtonDefaults.iconButtonColors(contentColor = Color.White),
-        modifier = Modifier.size(48.dp),
-    ) { Icon(icon, contentDescription = description) }
+    // The default ripple is nearly invisible on black, so show a white disc while pressed and fade
+    // it out afterwards; even a quick tap stays visible for a moment.
+    val haptic = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val background by animateColorAsState(
+        targetValue = if (pressed) Color.White.copy(alpha = 0.3f) else Color.Transparent,
+        animationSpec = tween(durationMillis = if (pressed) 0 else 220),
+        label = "pressed",
+    )
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier.size(48.dp).clip(CircleShape).background(background)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
+                // Same light tick as the remote page's keys.
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            },
+    ) { Icon(icon, contentDescription = description, tint = Color.White) }
 }

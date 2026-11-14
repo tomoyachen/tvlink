@@ -20,7 +20,8 @@
 - 兼容 Android 7 以前的电视（如小米电视 4A）：老 adbd 握手时不带 `features`，原版 dadb 会直接报错，
   所以 dadb 2.0.0 以源码形式放在 `app/src/main/java/dadb`（Apache 2.0）并修了三处（搜 "TVLink patch"）：
   缺 `features` 不报错；消息校验和只算实际发送的字节（老 adbd 会校验，错了直接断开整个连接）；
-  4KB 小包时流写入的字节计数。`app/src/test/java/dadb/OldAdbdCompatTest.kt` 按老 adbd 的规则校验发出的每个包；
+  4KB 小包时流写入的字节计数；close 之后不再自动重连（否则断线后残留的线程会悄悄重新连上电视，
+  卡住老电视单线程的 adbd，新连接一直握手不上）；握手阶段单独超时，并在真正等待电视授权时回调。`app/src/test/java/dadb/OldAdbdCompatTest.kt` 按老 adbd 的规则校验发出的每个包；
   老电视不支持 `cmd package install`，安装改走「推送 + pm install」
 
 - 文字输入靠 `ime` 模块「TVLink 远程输入」（约 13KB，打包在 App 里，连接时自动装到电视上）：

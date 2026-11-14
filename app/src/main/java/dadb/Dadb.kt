@@ -242,7 +242,19 @@ interface Dadb : AutoCloseable {
 
         @JvmStatic
         @JvmOverloads
-        fun create(host: String, port: Int, keyPair: AdbKeyPair? = AdbKeyPair.readDefault(), connectTimeout: Int = 0, socketTimeout: Int = 0, keepAlive: Boolean = false): Dadb = DadbImpl(host, port, keyPair, connectTimeout, socketTimeout, keepAlive = keepAlive)
+        fun create(
+            host: String,
+            port: Int,
+            keyPair: AdbKeyPair? = AdbKeyPair.readDefault(),
+            connectTimeout: Int = 0,
+            socketTimeout: Int = 0,
+            keepAlive: Boolean = false,
+            handshakeTimeout: Int = 0,
+            onAwaitingApproval: () -> Unit = {},
+        ): Dadb = DadbImpl(
+            host, port, keyPair, connectTimeout, socketTimeout,
+            keepAlive = keepAlive, handshakeTimeout = handshakeTimeout, onAwaitingApproval = onAwaitingApproval,
+        )
 
         @JvmStatic
         @JvmOverloads

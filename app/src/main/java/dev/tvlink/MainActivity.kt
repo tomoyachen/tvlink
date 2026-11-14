@@ -19,6 +19,16 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) handleApkIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        TvLink.onForeground()
+    }
+
+    override fun onStop() {
+        TvLink.onBackground()
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleApkIntent(intent)

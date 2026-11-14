@@ -17,8 +17,8 @@ android {
         applicationId = "dev.tvlink"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.3.3"
+        versionCode = 12
+        versionName = "0.3.8"
     }
 
     buildTypes {

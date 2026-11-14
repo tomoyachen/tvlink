@@ -108,19 +108,30 @@ internal class AdbConnection internal constructor(
 
         // writeTimeoutMillis is internal-only (tests inject a short value); it is NOT exposed on the
         // public Dadb.create API, which always uses WRITE_TIMEOUT_MILLIS.
-        fun connect(socket: Socket, keyPair: AdbKeyPair? = null, writeTimeoutMillis: Long = WRITE_TIMEOUT_MILLIS): AdbConnection {
+        fun connect(
+            socket: Socket,
+            keyPair: AdbKeyPair? = null,
+            writeTimeoutMillis: Long = WRITE_TIMEOUT_MILLIS,
+            onAwaitingApproval: () -> Unit = {},
+        ): AdbConnection {
             val source = socket.source()
             val sink = socket.sink()
             sink.timeout().timeout(writeTimeoutMillis, TimeUnit.MILLISECONDS)
-            return connect(source, sink, keyPair, socket)
+            return connect(source, sink, keyPair, socket, onAwaitingApproval)
         }
 
-        internal fun connect(source: Source, sink: Sink, keyPair: AdbKeyPair? = null, closeable: Closeable? = null): AdbConnection {
+        internal fun connect(
+            source: Source,
+            sink: Sink,
+            keyPair: AdbKeyPair? = null,
+            closeable: Closeable? = null,
+            onAwaitingApproval: () -> Unit = {},
+        ): AdbConnection {
             val adbReader = AdbReader(source)
             val adbWriter = AdbWriter(sink)
 
             try {
-                return connect(adbReader, adbWriter, keyPair, closeable)
+                return connect(adbReader, adbWriter, keyPair, closeable, onAwaitingApproval)
             } catch (e: AdbException) {
                 adbReader.close()
                 adbWriter.close()
@@ -136,7 +147,13 @@ internal class AdbConnection internal constructor(
             }
         }
 
-        private fun connect(adbReader: AdbReader, adbWriter: AdbWriter, keyPair: AdbKeyPair?, closeable: Closeable?): AdbConnection {
+        private fun connect(
+            adbReader: AdbReader,
+            adbWriter: AdbWriter,
+            keyPair: AdbKeyPair?,
+            closeable: Closeable?,
+            onAwaitingApproval: () -> Unit,
+        ): AdbConnection {
             adbWriter.writeConnect()
 
             var message = adbReader.readMessage()
@@ -150,6 +167,8 @@ internal class AdbConnection internal constructor(
 
                 message = adbReader.readMessage()
                 if (message.command == Constants.CMD_AUTH) {
+                    // TVLink patch: the key is not trusted yet; the device now asks its user to allow it.
+                    onAwaitingApproval()
                     adbWriter.writeAuth(Constants.AUTH_TYPE_RSA_PUBLIC, keyPair.publicKeyBytes)
                     message = adbReader.readMessage()
                 }

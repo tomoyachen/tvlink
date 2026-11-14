@@ -185,7 +185,7 @@ class TvSession(
             _keyboardError.value = e.message ?: e.javaClass.simpleName
             throw e
         }
-        if (closed.get()) input.close() else _remoteInput.value = input
+        if (closed.get()) input.close(restoreKeyboard = false) else _remoteInput.value = input
     }
 
     /**
@@ -194,7 +194,9 @@ class TvSession(
      */
     fun close(restoreKeyboard: Boolean = true) {
         if (!closed.compareAndSet(false, true)) return
-        if (restoreKeyboard) runCatching { _remoteInput.value?.close() }
+        // Always stop the IME connector: left running it keeps opening adb connections to the TV,
+        // and an old single-threaded adbd (Android 6 TVs) then stops answering new handshakes.
+        runCatching { _remoteInput.value?.close(restoreKeyboard) }
         _remoteInput.value = null
         writer.shutdownNow()
         runCatching { injector?.close() }
@@ -208,7 +210,7 @@ class TvSession(
         try {
             if (stream != null) {
                 if (System.currentTimeMillis() - lastPong > HEARTBEAT_S * 3 * 1000) {
-                    lost("电视无响应，已断开")
+                    lost(LOST_MESSAGE)
                     return
                 }
                 // Also keeps data flowing so idle reads never hit the socket timeout.
@@ -217,7 +219,7 @@ class TvSession(
                 exec("echo")
             }
         } catch (e: Exception) {
-            lost("已断开（${e.message ?: e.javaClass.simpleName}）")
+            lost(LOST_MESSAGE)
         }
     }
 
@@ -228,7 +230,7 @@ class TvSession(
                 block()
             } catch (e: Exception) {
                 Log.w(TAG, "command failed", e)
-                lost("已断开（${e.message ?: e.javaClass.simpleName}）")
+                lost(LOST_MESSAGE)
             }
         }
     }
@@ -245,6 +247,7 @@ class TvSession(
 
     private companion object {
         const val TAG = "TvSession"
+        const val LOST_MESSAGE = "连接已断开"
         const val REMOTE_DEX = "/data/local/tmp/tvlink-injector.dex"
         const val REMOTE_APK = "/data/local/tmp/tvlink-install.apk"
         const val REGULAR_FILE_0644 = 0x81A4 // S_IFREG | 0644

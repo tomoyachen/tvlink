@@ -1,7 +1,10 @@
 package dev.tvlink.ui
 
+import android.app.Activity
 import android.os.Build
+import android.os.SystemClock
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -13,6 +16,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -37,6 +41,8 @@ fun TvLinkApp() {
         val state by TvLink.state.collectAsState()
         val install by TvLink.install.collectAsState()
         var mirroring by rememberSaveable { mutableStateOf(false) }
+        // Declared before the screens so the TV picture's own back handler (and sheets) win over it.
+        DoubleBackToExit()
         when (val s = state) {
             is LinkState.Connected -> {
                 if (mirroring) {
@@ -63,3 +69,21 @@ private fun TvKeyboard(session: TvSession) {
     var dismissedId by remember { mutableStateOf(-1L) }
     if (field.id != dismissedId) InputSheet(field, input, onDismiss = { dismissedId = field.id })
 }
+
+/** A single back swipe on the main screens only warns; a second one within [EXIT_WINDOW_MS] exits. */
+@Composable
+private fun DoubleBackToExit() {
+    val context = LocalContext.current
+    var lastBackAt by remember { mutableLongStateOf(0L) }
+    BackHandler {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastBackAt < EXIT_WINDOW_MS) {
+            (context as Activity).finish()
+        } else {
+            lastBackAt = now
+            Toast.makeText(context, "再次侧滑退出应用", Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
+private const val EXIT_WINDOW_MS = 2_000L

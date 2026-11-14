@@ -12,7 +12,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -28,7 +27,8 @@ sealed interface LinkState {
     data object Idle : LinkState
     data class Connecting(val device: TvDevice, val waitingForApproval: Boolean = false) : LinkState
     data class Connected(val session: TvSession) : LinkState
-    data class Failed(val device: TvDevice, val message: String) : LinkState
+    /** [dropped]: an established connection was lost (vs. a connect attempt that failed). */
+    data class Failed(val device: TvDevice, val message: String, val dropped: Boolean = false) : LinkState
 }
 
 data class InstallState(
@@ -75,15 +75,14 @@ object TvLink {
         connectJob?.cancel()
         _state.value = LinkState.Connecting(device)
         connectJob = scope.launch {
-            // If the handshake stalls, the TV is showing its "allow USB debugging" dialog.
-            val hint = launch {
-                delay(1500)
-                val now = _state.value
-                if (now is LinkState.Connecting && now.device == device) _state.value = now.copy(waitingForApproval = true)
-            }
+            var askedApproval = false
             try {
-                val session = open(device)
-                hint.cancel()
+                val session = open(device) {
+                    // The TV is now showing its "allow USB debugging" dialog.
+                    askedApproval = true
+                    val now = _state.value
+                    if (now is LinkState.Connecting && now.device == device) _state.value = now.copy(waitingForApproval = true)
+                }
                 val saved = device.copy(name = session.info.model)
                 store.save(saved)
                 _devices.value = store.all()
@@ -93,19 +92,21 @@ object TvLink {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                hint.cancel()
-                _state.value = LinkState.Failed(device, describe(e))
+                _state.value = LinkState.Failed(device, describe(e, askedApproval))
             }
         }
     }
 
-    private fun open(device: TvDevice): TvSession {
+    private fun open(device: TvDevice, onAwaitingApproval: () -> Unit): TvSession {
         val dadb = Dadb.create(
             device.host, device.port, keyPair(),
             connectTimeout = 4_000,
             // Long enough to tap "allow" on the TV and for slow installs; the heartbeat keeps idle reads alive.
             socketTimeout = 120_000,
             keepAlive = true,
+            // A trusted phone gets an answer within a second or two; silence means adbd is stuck.
+            handshakeTimeout = 15_000,
+            onAwaitingApproval = onAwaitingApproval,
         )
         try {
             val props = dadb.open("shell:getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.sdk")
@@ -207,8 +208,30 @@ object TvLink {
         }
     }
 
+    @Volatile private var foreground = false
+
+    /**
+     * A dropped connection (often the system freezing the app in the background) is reconnected
+     * once: right away if TVLink is on screen, otherwise when it comes back to the foreground.
+     */
     private fun onLost(session: TvSession, reason: String) {
-        if (this.session === session) _state.value = LinkState.Failed(session.device, reason)
+        if (this.session !== session) return
+        _state.value = LinkState.Failed(session.device, reason, dropped = true)
+        if (foreground) reconnectDropped()
+    }
+
+    fun onForeground() {
+        foreground = true
+        reconnectDropped()
+    }
+
+    fun onBackground() {
+        foreground = false
+    }
+
+    private fun reconnectDropped() {
+        val failed = _state.value as? LinkState.Failed ?: return
+        if (failed.dropped) connect(failed.device)
     }
 
     @Synchronized
@@ -235,13 +258,13 @@ object TvLink {
         return file
     }
 
-    private fun describe(e: Throwable): String {
+    private fun describe(e: Throwable, askedApproval: Boolean = false): String {
         val chain = generateSequence(e) { it.cause }.toList()
         return when {
             chain.any { it is AdbAuthException } -> "电视拒绝了连接"
             isConnectionRefused(e) -> REFUSED_MESSAGE
             chain.any { it is SocketTimeoutException } && chain.any { it.message?.contains("handshake") == true } ->
-                "未在电视上点「允许」"
+                if (askedApproval) "未在电视上点「允许」" else "电视无响应，可重启电视后再试"
             // On Android, "no route to host" also surfaces as ConnectException, so this must come after the refused check.
             chain.any { it is ConnectException || it is NoRouteToHostException || it is UnknownHostException || it is SocketTimeoutException } ->
                 OFFLINE_MESSAGE

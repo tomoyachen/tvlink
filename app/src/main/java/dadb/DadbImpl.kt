@@ -31,6 +31,10 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
         private val connectTimeout: Int = 0,
         private val socketTimeout: Int = 0,
         private val keepAlive: Boolean = false,
+        // TVLink patch: read timeout for the handshake until the device asks its user to allow the
+        // key, so an unresponsive adbd fails fast instead of waiting [socketTimeout].
+        private val handshakeTimeout: Int = 0,
+        private val onAwaitingApproval: () -> Unit = {},
         // Internal-only: tests inject a short write timeout. Not exposed on the public Dadb.create API.
         private val writeTimeoutMillis: Long = AdbConnection.WRITE_TIMEOUT_MILLIS,
 ) : Dadb {
@@ -58,6 +62,11 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
 
     private var connection: Pair<AdbConnection, Socket>? = null
 
+    // TVLink patch: once closed, never reconnect. Upstream reopens a fresh connection on the next
+    // call after close(), so any thread still holding this Dadb silently re-attached to the device.
+    @Volatile
+    private var closed = false
+
     override fun open(destination: String) = connection().open(destination)
 
     override fun supportsFeature(feature: String): Boolean {
@@ -65,6 +74,7 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
     }
 
     override fun close() {
+        closed = true
         connection?.first?.close()
     }
     override fun toString() = "$host:$port"
@@ -76,6 +86,7 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
 
     @Synchronized
     private fun connection(): AdbConnection {
+        if (closed) throw AdbConnectionClosedException("Dadb is closed")
         var connection = connection
         if (connection == null || connection.second.isClosed) {
             connection = newConnection()
@@ -87,7 +98,7 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
     private fun newConnection(): Pair<AdbConnection, Socket> {
         val socketAddress = InetSocketAddress(host, port)
         val socket = Socket()
-        socket.soTimeout = socketTimeout
+        socket.soTimeout = if (handshakeTimeout > 0) handshakeTimeout else socketTimeout
         try {
             socket.connect(socketAddress, connectTimeout)
         } catch (e: IOException) {
@@ -98,7 +109,11 @@ internal class DadbImpl @Throws(IllegalArgumentException::class) constructor(
         if (keepAlive) {
             socket.keepAlive = true
         }
-        val adbConnection = AdbConnection.connect(socket, keyPair, writeTimeoutMillis)
+        val adbConnection = AdbConnection.connect(socket, keyPair, writeTimeoutMillis) {
+            socket.soTimeout = socketTimeout // a person may take a while to tap "allow"
+            onAwaitingApproval()
+        }
+        socket.soTimeout = socketTimeout
         return adbConnection to socket
     }
 }

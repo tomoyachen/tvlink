@@ -108,8 +108,8 @@ fun RemoteScreen(session: TvSession, install: InstallState?, onMirror: () -> Uni
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 PowerKey()
-                RoundKey(KeyEvent.KEYCODE_HOME, icon = Icons.Default.Home, label = "主页", hold = Hold.LongPress)
                 RoundKey(KeyEvent.KEYCODE_MENU, icon = Icons.Default.Menu, label = "菜单", hold = Hold.LongPress)
+                RoundKey(KeyEvent.KEYCODE_HOME, icon = Icons.Default.Home, label = "主页", hold = Hold.LongPress)
                 RoundKey(KeyEvent.KEYCODE_BACK, icon = Icons.AutoMirrored.Filled.ArrowBack, label = "返回", hold = Hold.LongPress)
             }
 

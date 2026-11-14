@@ -129,13 +129,18 @@ class RemoteInput(
         }
     }
 
-    /** Gives the TV its own keyboard back. Call before the adb connection closes. */
-    fun close() {
+    /**
+     * Stops reconnecting and, if [restoreKeyboard], gives the TV its own keyboard back (needs a live
+     * connection; after a dropped connection the TV restores it by itself within 15 s).
+     */
+    fun close(restoreKeyboard: Boolean = true) {
         if (!closed.compareAndSet(false, true)) return
         writer.shutdown()
         runCatching { writer.awaitTermination(500, java.util.concurrent.TimeUnit.MILLISECONDS) }
-        send("BYE")
-        previousIme?.let { runCatching { session.exec("ime set $it") } }
+        if (restoreKeyboard) {
+            send("BYE")
+            previousIme?.let { runCatching { session.exec("ime set $it") } }
+        }
         runCatching { stream?.close() }
         stream = null
         _ready.value = false
